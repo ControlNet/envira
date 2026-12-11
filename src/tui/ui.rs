@@ -3239,4 +3239,57 @@ mod tests {
             "Selected preview stayed in user mode\n{s}"
         );
     }
+
+    #[test]
+    fn late_sudo_prompt_keeps_the_plan_title_and_selection() {
+        let mut a = app();
+        // Passwordless sudo at start: Enter emits StartRun without opening the dialog first.
+        assert!(!a.facts.sudo_asks_password());
+        a.selected = ["nmap".to_string(), "lsd".to_string()].into();
+        a.on_key(key(KeyCode::Enter));
+        assert_eq!(a.screen, Screen::Plan);
+        let original_title = a.plan.as_ref().unwrap().1.clone();
+        assert_eq!(original_title, "install · 2 items");
+        a.on_key(key(KeyCode::Down));
+        let cursor_before = a.plan_cursor;
+
+        let cmds = a.on_key(key(KeyCode::Enter));
+        let [Cmd::StartRun { command, .. }] = cmds.as_slice() else {
+            panic!("{cmds:?}");
+        };
+        assert_eq!(command, "install");
+
+        // The sudo ticket ran out before the run started: the dialog opens over the plan.
+        a.ask_sudo();
+        assert!(a.sudo.is_some());
+
+        // Back returns to the same plan screen as before Enter.
+        a.on_key(key(KeyCode::Esc));
+        assert!(a.sudo.is_none());
+        assert_eq!(a.screen, Screen::Plan);
+        assert_eq!(a.plan.as_ref().unwrap().1, original_title);
+        assert_eq!(a.plan_cursor, cursor_before);
+        let s = render(&a, 140, 40);
+        assert!(
+            s.contains("review plan · install · 2 items"),
+            "plan header lost its title\n{s}"
+        );
+
+        // User mode from the late dialog also keeps the original title prefix.
+        a.on_key(key(KeyCode::Enter));
+        a.ask_sudo();
+        a.on_key(key(KeyCode::Right));
+        a.on_key(key(KeyCode::Enter));
+        assert_eq!(a.plan.as_ref().unwrap().1, "install · 2 items · user mode");
+
+        // Leaving the plan gives back the selection and resets user mode.
+        a.on_key(key(KeyCode::Esc));
+        assert_eq!(a.screen, Screen::Dashboard);
+        assert!(!a.user_mode);
+        assert_eq!(
+            a.selected,
+            ["nmap".to_string(), "lsd".to_string()].into(),
+            "selection was lost"
+        );
+    }
 }

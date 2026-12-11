@@ -24,7 +24,7 @@ use crate::plan::Plan;
 use crate::selfupdate;
 use crate::state::{self, State};
 use crate::status::{self, Snapshot};
-use app::{App, Cmd, Screen};
+use app::{App, Cmd};
 use theme::Theme;
 
 enum AppEvent {
@@ -464,10 +464,14 @@ async fn event_loop(term: &mut DefaultTerminal, mut sess: Session, theme: Theme)
                     });
                 }
                 Cmd::StartRun { plan, command } => {
+                    if app.plan.is_none() || app.sudo.is_some() {
+                        continue;
+                    }
                     let lock = match state::RunLock::acquire(&sess.paths, &sess.facts) {
                         Ok(l) => l,
                         Err(e) => {
-                            app.screen = Screen::Dashboard;
+                            password = None;
+                            app.leave_plan();
                             app.notify(format!("{e:#}"));
                             continue;
                         }
@@ -478,7 +482,7 @@ async fn event_loop(term: &mut DefaultTerminal, mut sess: Session, theme: Theme)
                             Some(pw) => match crate::askpass::Askpass::start(pw) {
                                 Ok(a) => askpass = Some(a),
                                 Err(e) => {
-                                    app.screen = Screen::Dashboard;
+                                    app.leave_plan();
                                     app.notify(format!(
                                         "cannot hand sudo's password to the steps: {e}"
                                     ));
@@ -489,7 +493,7 @@ async fn event_loop(term: &mut DefaultTerminal, mut sess: Session, theme: Theme)
                             // which steps do not see, or one that ran out): ask in the dialog.
                             None if !crate::app::sudo_without_password() => {
                                 drop(lock);
-                                app.ask_sudo(plan, command);
+                                app.ask_sudo();
                                 continue;
                             }
                             None => {}

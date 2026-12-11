@@ -1375,12 +1375,11 @@ impl App {
             return vec![];
         }
         self.sudo = None;
-        let Some((plan, title)) = self.plan.take() else {
+        let Some((plan, title)) = &self.plan else {
             return vec![];
         };
-        self.selected.clear();
         vec![Cmd::StartRun {
-            plan,
+            plan: plan.clone(),
             command: title.split_whitespace().next().unwrap_or("run").to_string(),
         }]
     }
@@ -1399,9 +1398,7 @@ impl App {
             .map(|(_, t)| t.clone())
             .unwrap_or_default();
         if plan.is_empty() {
-            self.plan = None;
-            self.user_mode = false;
-            self.screen = Screen::Dashboard;
+            self.leave_plan();
             let why = plan
                 .skipped
                 .first()
@@ -1420,11 +1417,23 @@ impl App {
         self.plan_view = View::default();
     }
 
+    /// Leaves the plan screen for the dashboard, keeping the selection intact.
+    pub fn leave_plan(&mut self) {
+        self.plan = None;
+        self.plan_req = None;
+        // User mode was for that plan: the Selected panel previews as Enter plans.
+        self.user_mode = false;
+        self.sudo = None;
+        self.screen = Screen::Dashboard;
+    }
+
     /// sudo wanted a password after all (its ticket ran out since the plan was made): ask in
-    /// the dialog over this plan.
-    pub fn ask_sudo(&mut self, plan: Plan, command: String) {
+    /// the dialog over the plan still on screen.
+    pub fn ask_sudo(&mut self) {
+        let Some((plan, _)) = &self.plan else {
+            return;
+        };
         let n = plan.sudo_units(&self.facts);
-        self.plan = Some((plan, command));
         self.screen = Screen::Plan;
         self.sudo = Some(crate::sudo_prompt::Prompt::new(
             n,
@@ -1435,17 +1444,12 @@ impl App {
 
     fn plan_key(&mut self, k: KeyEvent) -> Vec<Cmd> {
         let Some((plan, title)) = &self.plan else {
-            self.screen = Screen::Dashboard;
+            self.leave_plan();
             return vec![];
         };
         let n = plan.units.len();
         match k.code {
-            KeyCode::Esc | KeyCode::Char('q') => {
-                self.plan = None;
-                // User mode was for that plan: the Selected panel previews as Enter plans.
-                self.user_mode = false;
-                self.screen = Screen::Dashboard;
-            }
+            KeyCode::Esc | KeyCode::Char('q') => self.leave_plan(),
             KeyCode::Up | KeyCode::Char('k') => {
                 self.plan_cursor = self.plan_cursor.saturating_sub(1);
                 self.plan_cmd_scroll = 0;
@@ -1469,14 +1473,10 @@ impl App {
                     ));
                     return vec![];
                 }
-                let cmd = Cmd::StartRun {
+                return vec![Cmd::StartRun {
                     plan: plan.clone(),
                     command: title.split_whitespace().next().unwrap_or("run").to_string(),
-                };
-                self.plan = None;
-                self.user_mode = false;
-                self.selected.clear();
-                return vec![cmd];
+                }];
             }
             _ => {}
         }
@@ -1679,6 +1679,11 @@ impl App {
     }
 
     pub fn start_run(&mut self, plan: Plan, run_id: String, ctl: Option<watch::Sender<Control>>) {
+        self.plan = None;
+        self.plan_req = None;
+        self.user_mode = false;
+        self.sudo = None;
+        self.selected.clear();
         self.last_run = None;
         self.run = Some(RunView::new(plan, run_id, ctl));
         self.steps_view = View::default();
@@ -2049,7 +2054,12 @@ pub mod tests {
         let ids: Vec<&str> = plan.units.iter().map(|u| u.id.as_str()).collect();
         assert_eq!(ids, vec!["fnm", "nodejs", "npm-prefix", "codex"]);
         let cmds = a.on_key(key(KeyCode::Enter));
-        assert!(matches!(&cmds[..], [Cmd::StartRun { command, .. }] if command == "install"));
+        let [Cmd::StartRun { plan, command }] = cmds.as_slice() else {
+            panic!("{cmds:?}");
+        };
+        assert_eq!(command, "install");
+        a.start_run(plan.clone(), "r1".into(), None);
+        assert_eq!(a.screen, Screen::Run);
         assert!(a.selected.is_empty());
     }
 
@@ -2660,8 +2670,8 @@ pub mod tests {
         a.on_key(key(KeyCode::Enter));
         let plan = a.plan.clone().unwrap().0;
         a.on_key(key(KeyCode::Enter));
-        assert!(a.selected.is_empty());
         a.start_run(plan, "20261031-070000".into(), None);
+        assert!(a.selected.is_empty());
         a.on_exec(Event::Finished(RunRecord::default()));
         a.on_key(key(KeyCode::Enter));
         assert_eq!(a.screen, Screen::Dashboard);
