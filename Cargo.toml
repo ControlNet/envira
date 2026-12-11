@@ -26,6 +26,8 @@ pkg-url = "{ repo }/releases/download/v{ version }/envira-aarch64-linux"
 pkg-url = "{ repo }/releases/download/v{ version }/envira-aarch64-linux"
 [package.metadata.binstall.overrides.aarch64-apple-darwin]
 pkg-url = "{ repo }/releases/download/v{ version }/envira-aarch64-macos"
+[package.metadata.binstall.overrides.x86_64-apple-darwin]
+pkg-url = "{ repo }/releases/download/v{ version }/envira-x86_64-macos"
 
 [dependencies]
 anyhow = "1.0.104"

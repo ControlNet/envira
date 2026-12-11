@@ -484,17 +484,18 @@ fn in_user_base(facts: &Facts, exe: &Path) -> bool {
         || base.is_some_and(|b| canon(PathBuf::from(b)) == root)
 }
 
+/// Release asset name for `arch` and `os`, or an error when no prebuilt binary exists.
+fn release_asset(arch: &str, os: &str) -> Result<String> {
+    if !matches!((arch, os), ("x86_64" | "aarch64", "linux" | "macos")) {
+        bail!("there is no release binary for {arch} {os}");
+    }
+    Ok(format!("envira-{arch}-{os}"))
+}
+
 /// Downloads the release binary for this machine, checks its SHA-256 and that it runs, then
 /// puts it in place of `exe` (atomically when the directory is writable, else with sudo).
 fn replace_binary(facts: &Facts, exe: &Path, version: &str) -> Result<()> {
-    let arch = std::env::consts::ARCH;
-    let asset = format!("envira-{arch}-{}", facts.os);
-    if !matches!(
-        (arch, facts.os.as_str()),
-        ("x86_64" | "aarch64", "linux") | ("aarch64", "macos")
-    ) {
-        bail!("there is no release binary for {arch} {}", facts.os);
-    }
+    let asset = release_asset(std::env::consts::ARCH, &facts.os)?;
     let url = format!("{}/download/v{version}/{asset}", releases());
     let c = crate::fetch::client()?;
     println!("Downloading {url}");
@@ -1076,5 +1077,27 @@ mod tests {
             assert!(leftovers(target.path()).is_empty());
             assert_eq!(std::fs::read_dir(stage.path()).unwrap().count(), 0);
         }
+    }
+
+    #[test]
+    fn release_asset_covers_supported_platforms() {
+        assert_eq!(
+            release_asset("x86_64", "linux").unwrap(),
+            "envira-x86_64-linux"
+        );
+        assert_eq!(
+            release_asset("aarch64", "linux").unwrap(),
+            "envira-aarch64-linux"
+        );
+        assert_eq!(
+            release_asset("aarch64", "macos").unwrap(),
+            "envira-aarch64-macos"
+        );
+        assert_eq!(
+            release_asset("x86_64", "macos").unwrap(),
+            "envira-x86_64-macos"
+        );
+        assert!(release_asset("riscv64", "linux").is_err());
+        assert!(release_asset("x86_64", "freebsd").is_err());
     }
 }
