@@ -97,7 +97,7 @@ Bundles (`envira install <bundle>`):
   then to the catalog built into the binary. `--no-remote` uses only the built-in one.
 - Your own items go in `~/.config/envira/catalog.d/*.toml`. `envira catalog schema` prints the
   format, and `envira catalog check` validates it.
-- Variables for the install script: `ENVIRA_VERSION=v0.2.0` pins a release,
+- Variables for the install script: `ENVIRA_VERSION=v0.1.6` pins a release,
   `ENVIRA_INSTALL_DIR` changes where it puts the binary, and `ENVIRA_NO_LAUNCH=1` only installs.
 
 ### JSON output for scripts
