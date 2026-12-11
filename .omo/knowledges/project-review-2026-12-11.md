@@ -51,6 +51,25 @@ was done about it:
   and `}` on their own lines. `status::probe_config` resolves `scope = "any"` with the
   planner's `resolve_scope`.
 
+## Upstream breakage the first CI run after the fixes showed
+
+Both were unrelated to the fixes; the weekly `rust.yaml` run is there to catch this kind.
+
+- **omp** (`curl -fsSL https://omp.sh/install | sh`) now needs the `openssl` command to verify
+  its download; Fedora's container image has none. The catalog got an `openssl` tool (in the
+  `base` bundle) and omp depends on it. In user mode the administrator provides it
+  (`tests/integration/full.sh`).
+- **LunarVim was removed from the catalog** (the user's decision). Neovim 0.13.0 (2026-12-09)
+  dropped `vim.tbl_add_reverse_lookup`, which LunarVim 1.4 calls at start: the installer hung
+  until envira's 30-minute step timeout on every distribution, and `lvim` did not start.
+  LunarVim's last release is 1.4.0 (May 2024, branch `release-1.4/neovim-0.9`) and its last
+  commit is from June 2025. Its `master` branch installs and starts on 0.13 but logs errors
+  from its LSP setup. Pinning an old Neovim for it was rejected: it would hold everyone's
+  Neovim back for an opt-in extra. The legacy scripts still try to install it, and
+  `verify.sh` keeps `check_optional_cmd "lvim"`; the test `catalog_covers_verify_sh` names
+  `lvim` as the one command the catalog no longer provides. No catalog entry declares `lanes`
+  any more; the field stays in the schema.
+
 ## Left as it is
 
 - `envira fs` edits rewrite a CRLF file with LF line endings. Config files in a home directory
