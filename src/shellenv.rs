@@ -86,7 +86,7 @@ pub fn render(cat: &Catalog, facts: &Facts, paths: &Paths, present: &BTreeSet<St
                 .flat_map(|s| &s.path),
         )
         .collect();
-    let order: Vec<&str> = crate::status::managed_dirs(cat)
+    let order: Vec<&str> = crate::status::managed_dirs(cat, facts)
         .into_iter()
         .filter(|d| rendered.iter().any(|r| r.as_str() == *d))
         .collect();
@@ -359,7 +359,7 @@ mod tests {
             .flat_map(|s| &s.path)
             .chain(&cat.env.shell_path)
             .collect();
-        let expected: Vec<String> = crate::status::managed_dirs(&cat)
+        let expected: Vec<String> = crate::status::managed_dirs(&cat, &facts)
             .into_iter()
             .filter(|p| rendered.iter().any(|r| r.as_str() == *p))
             .map(|p| facts.expand_home(p))
@@ -512,6 +512,29 @@ mod tests {
         assert_eq!(
             rc_duplicates(&cat, &facts, &present),
             vec!["~/.zshrc:1: alias ls=lsd"]
+        );
+    }
+
+    #[test]
+    fn homebrew_env_sh_includes_apple_silicon_and_intel_prefixes() {
+        let (_d, cat, mut facts, paths) = setup();
+        facts.os = "macos".into();
+        facts.distro_id = "macos".into();
+        facts.families = vec!["macos".into()];
+        facts.arch = "x86_64".into();
+        let present: BTreeSet<String> = ["homebrew".to_string()].into();
+        let r = render(&cat, &facts, &paths, &present);
+        assert!(
+            r.env_sh.contains(
+                "# PATH, from the last to the first\n\
+                 envira_path_prepend \"/usr/local/sbin\"\n\
+                 envira_path_prepend \"/usr/local/bin\"\n\
+                 envira_path_prepend \"/opt/homebrew/sbin\"\n\
+                 envira_path_prepend \"/opt/homebrew/bin\"\n\
+                 envira_path_prepend \"$HOME/.local/bin\"\n"
+            ),
+            "{}",
+            r.env_sh
         );
     }
 }

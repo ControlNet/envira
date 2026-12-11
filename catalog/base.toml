@@ -10,7 +10,7 @@ detect = { cmd = "brew --version", version = 'Homebrew (\S+)' }
 # Its installer needs an interactive sudo and the Command Line Tools; envira leaves it to the user.
 # Without it, brew entries are skipped and the next route (if any) is used.
 manual = "https://brew.sh (then open a new terminal)"
-shell = { path = ["/opt/homebrew/bin", "/opt/homebrew/sbin"] }
+shell = { path = ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/local/sbin"] }
 
 [tools.git]
 desc = "Version control"

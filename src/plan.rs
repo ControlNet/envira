@@ -1445,6 +1445,24 @@ mod tests {
     }
 
     #[test]
+    fn intel_macos_uses_homebrew_and_skips_linux_x86_64_release_assets() {
+        let c = cat();
+        let mut f = mac();
+        f.arch = "x86_64".into();
+        let with_brew = set(&["curl", "unzip", "homebrew"]);
+        let mut p = Planner::new(&c, &f, &with_brew);
+        assert_eq!(p.choose("bat").unwrap().via, "brew");
+        assert_eq!(p.choose("lazygit").unwrap().via, "brew");
+        assert!(p.choose("docker").unwrap_err().contains("Linux only"));
+
+        // Without Homebrew, Intel macOS must not pick Linux's x86_64 github-release table entry.
+        let without_brew = set(&["curl", "unzip"]);
+        let mut p = Planner::new(&c, &f, &without_brew);
+        let lazygit = p.choose("lazygit").unwrap_err();
+        assert!(lazygit.contains("needs homebrew"), "{lazygit}");
+    }
+
+    #[test]
     fn linux_never_picks_homebrew() {
         let c = cat();
         let f = Facts::sample(Path::new("/home/user"));

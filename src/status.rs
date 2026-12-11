@@ -282,14 +282,15 @@ impl Snapshot {
 }
 
 /// The PATH directories envira manages, first one first: the catalog's `env.path`, its
-/// `env.shell_path`, then each tool's `shell.path` (tools by id), each once. Detection searches
-/// them in this order, and env.sh puts those it renders in front of PATH in this order too, so
-/// a shell runs the copy of a command that status reports.
-pub fn managed_dirs(cat: &Catalog) -> Vec<&str> {
+/// `env.shell_path`, then each applicable tool's `shell.path` (tools by id), each once. Detection
+/// searches them in this order, and env.sh puts those it renders in front of PATH in this order
+/// too, so a shell runs the copy of a command that status reports.
+pub fn managed_dirs<'a>(cat: &'a Catalog, facts: &Facts) -> Vec<&'a str> {
     let mut dirs: Vec<&str> = Vec::new();
     let tools = cat
         .tools
         .values()
+        .filter(|t| crate::template::unmet(&t.when, facts).is_none())
         .flat_map(|t| t.shell.iter().flat_map(|s| &s.path));
     for d in cat.env.path.iter().chain(&cat.env.shell_path).chain(tools) {
         if !d.is_empty() && !dirs.contains(&d.as_str()) {
@@ -308,7 +309,7 @@ pub fn effective_path(cat: &Catalog, facts: &Facts) -> String {
             dirs.push(d);
         }
     };
-    for d in managed_dirs(cat) {
+    for d in managed_dirs(cat, facts) {
         push(facts.expand_home(d));
     }
     if let Some(p) = std::env::var_os("PATH") {
@@ -1126,5 +1127,25 @@ mod tests {
         );
         assert!(p.contains("/home/user/.local/share/fnm/aliases/default/bin"));
         assert_eq!(p.matches("/home/user/.cargo/bin:").count(), 1);
+    }
+
+    #[test]
+    fn managed_dirs_includes_intel_homebrew_only_on_macos() {
+        let c = cat();
+        let linux = Facts::sample(Path::new("/home/user"));
+        let linux_dirs = managed_dirs(&c, &linux);
+        assert!(!linux_dirs.contains(&"/usr/local/bin"), "{linux_dirs:?}");
+        assert!(!linux_dirs.contains(&"/usr/local/sbin"), "{linux_dirs:?}");
+
+        let mut mac = Facts::sample(Path::new("/Users/user"));
+        mac.os = "macos".into();
+        mac.distro_id = "macos".into();
+        mac.families = vec!["macos".into()];
+        mac.arch = "x86_64".into();
+        let mac_dirs = managed_dirs(&c, &mac);
+        let opt_bin = mac_dirs.iter().position(|d| *d == "/opt/homebrew/bin");
+        let usr_bin = mac_dirs.iter().position(|d| *d == "/usr/local/bin");
+        let usr_sbin = mac_dirs.iter().position(|d| *d == "/usr/local/sbin");
+        assert!(opt_bin < usr_bin && usr_bin < usr_sbin, "{mac_dirs:?}");
     }
 }

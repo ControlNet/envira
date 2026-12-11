@@ -103,7 +103,7 @@ pub fn placeholders(tpl: &str) -> Vec<String> {
 #[derive(Debug, Clone)]
 pub struct Vars {
     /// Key of per-platform tables: the arch on Linux (`x86_64`), `<os>-<arch>` elsewhere
-    /// (`macos-aarch64`), so a table of Linux assets has no value on a Mac.
+    /// (`macos-aarch64`, `macos-x86_64`), so a table of Linux assets has no value on a Mac.
     pub variant: String,
     builtins: BTreeMap<&'static str, String>,
     params: Params,
@@ -547,6 +547,14 @@ mod tests {
         let both = p(json!({"asset": {"aarch64": "a-linux-arm", "macos-aarch64": "a-darwin-arm"}}));
         let v = Vars::new(&facts, "a", "a", "~/.local/bin", false).with_params(&both);
         assert_eq!(v.expand("{asset}", Ctx::Shell).unwrap(), "a-darwin-arm");
+        // Intel macOS uses `macos-x86_64`, never the plain Linux `x86_64` key.
+        facts.arch = "x86_64".into();
+        let v = Vars::new(&facts, "a", "a", "~/.local/bin", false).with_params(&linux_only);
+        let err = v.expand("{asset}", Ctx::Shell).unwrap_err();
+        assert!(err.contains("macos-x86_64"), "{err}");
+        let intel = p(json!({"asset": {"x86_64": "a-linux-x64", "macos-x86_64": "a-darwin-x64"}}));
+        let v = Vars::new(&facts, "a", "a", "~/.local/bin", false).with_params(&intel);
+        assert_eq!(v.expand("{asset}", Ctx::Shell).unwrap(), "a-darwin-x64");
         // Linux keeps reading the plain arch key.
         let f = Facts::sample(Path::new("/home/user"));
         let v = Vars::new(&f, "a", "a", "~/.local/bin", false).with_params(&both);
