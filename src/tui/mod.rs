@@ -56,7 +56,7 @@ enum AppEvent {
 #[derive(Default)]
 struct Shutdown {
     run: std::sync::Mutex<Option<(watch::Sender<Control>, Arc<AtomicBool>)>>,
-    /// Self-update has the terminal (and may be replacing the binary): wait for it.
+    /// Self-update may be replacing the binary: wait for it.
     away: AtomicBool,
 }
 
@@ -416,10 +416,7 @@ async fn event_loop(term: &mut DefaultTerminal, mut sess: Session, theme: Theme)
                     }
                 },
                 Cmd::SelfUpdate => {
-                    shutdown.away.store(true, Ordering::SeqCst);
-                    let r = self_update(term, &mut input, &tx).await;
-                    shutdown.away.store(false, Ordering::SeqCst);
-                    let (msg, updated) = r?;
+                    let (msg, updated) = self_update(term, &mut input, &tx, &shutdown.away).await?;
                     if updated {
                         // This process is still the old version; the next start is the new one.
                         app.self_latest = None;
@@ -531,6 +528,7 @@ async fn self_update(
     term: &mut DefaultTerminal,
     input: &mut JoinHandle<()>,
     tx: &mpsc::UnboundedSender<AppEvent>,
+    away: &AtomicBool,
 ) -> Result<(Option<String>, bool)> {
     input.abort();
     restore();
@@ -538,7 +536,11 @@ async fn self_update(
         check: false,
         version: None,
     };
-    let res = tokio::task::spawn_blocking(move || selfupdate::run(&opts)).await?;
+    // Only while the binary may be being replaced: the prompts after it do not hold up SIGTERM.
+    away.store(true, Ordering::SeqCst);
+    let res = tokio::task::spawn_blocking(move || selfupdate::run(&opts)).await;
+    away.store(false, Ordering::SeqCst);
+    let res = res?;
     let updated = matches!(res, Ok(selfupdate::Outcome::Updated(_)));
     let toast = match res {
         Ok(selfupdate::Outcome::Updated(exe)) => {
