@@ -1767,6 +1767,51 @@ impl App {
         self.detecting = true;
         vec![Cmd::Refresh(Fetch::IfStale)]
     }
+
+    /// The run task ended without sending `Event::Finished` (for example, a panic): end the run
+    /// on screen with a clear message so the user can leave.
+    pub fn on_exec_closed(&mut self) -> Vec<Cmd> {
+        let Some(run) = &mut self.run else {
+            return vec![];
+        };
+        if run.finished.is_some() {
+            return vec![];
+        }
+        for u in &mut run.units {
+            match *u {
+                UnitState::Running(started) => {
+                    *u = UnitState::Done(
+                        Outcome::Failed("run ended unexpectedly".into()),
+                        started.elapsed(),
+                    );
+                }
+                UnitState::Queued => {
+                    *u = UnitState::Done(Outcome::Skipped, Duration::ZERO);
+                }
+                UnitState::Done(..) => {}
+            }
+        }
+        let rec = RunRecord::load(&self.paths, &run.run_id).unwrap_or_default();
+        let elapsed = run.started.elapsed();
+        if let Some(i) = run.units.iter().position(|u| {
+            matches!(
+                u,
+                UnitState::Done(Outcome::Failed(_) | Outcome::Cancelled, _)
+            )
+        }) {
+            run.sel = i;
+            run.scroll = 0;
+        }
+        let id = run.run_id.clone();
+        run.finished = Some((rec.clone(), elapsed));
+        run.ctl = None;
+        self.warn("The run stopped unexpectedly before finishing");
+        let t = self.retry_targets(&id, &rec);
+        let left = !t.is_empty() || rec.shell_env_error.is_some();
+        self.last_run = left.then_some((id, t, false));
+        self.detecting = true;
+        vec![Cmd::Refresh(Fetch::IfStale)]
+    }
 }
 
 #[cfg(test)]
@@ -2301,6 +2346,39 @@ pub mod tests {
         assert_eq!(c.cancel_seq, 1);
         a.on_exec(Event::Finished(RunRecord::default()));
         assert!(a.terminate());
+    }
+
+    #[test]
+    fn run_closed_without_finished_ends_and_can_be_left() {
+        let mut a = app();
+        let plan = a.make_plan(&["codex".into()]);
+        a.start_run(plan, "r1".into(), None);
+        a.on_exec(Event::UnitStarted(0));
+        // Before the channel closes, the user cannot leave.
+        a.on_key(key(KeyCode::Esc));
+        assert_eq!(a.screen, Screen::Run);
+        assert!(a.on_key(key(KeyCode::Char('q'))).is_empty());
+
+        let cmds = a.on_exec_closed();
+        assert!(matches!(cmds[..], [Cmd::Refresh(_)]));
+        let run = a.run.as_ref().unwrap();
+        assert!(run.finished.is_some());
+        assert!(matches!(
+            &run.units[0],
+            UnitState::Done(Outcome::Failed(m), _) if m == "run ended unexpectedly"
+        ));
+        assert!(matches!(
+            &run.units[1],
+            UnitState::Done(Outcome::Skipped, _)
+        ));
+        assert_eq!(
+            a.toast_text(),
+            Some("The run stopped unexpectedly before finishing")
+        );
+        assert!(a.terminate());
+        assert!(matches!(a.on_key(key(KeyCode::Char('q')))[..], [Cmd::Quit]));
+        a.on_key(key(KeyCode::Enter));
+        assert_eq!(a.screen, Screen::Dashboard);
     }
 
     #[test]

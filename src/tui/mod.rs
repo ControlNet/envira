@@ -36,6 +36,8 @@ enum AppEvent {
     /// A newer envira release, if any.
     SelfLatest(Option<String>),
     Exec(exec::Event),
+    /// The run task ended without sending `Event::Finished`.
+    ExecClosed,
     Error(String),
     /// SIGTERM or SIGHUP (the terminal went away).
     Terminate,
@@ -308,7 +310,7 @@ async fn event_loop(term: &mut DefaultTerminal, mut sess: Session, theme: Theme)
                 Some(ev) => ev,
                 None => return Ok(0),
             },
-            Some(ev) = next_exec(&mut exec_rx) => AppEvent::Exec(ev),
+            ev = next_exec(&mut exec_rx) => ev.map_or(AppEvent::ExecClosed, AppEvent::Exec),
         };
         // Fold what is already queued into one redraw (fast installer output), up to a limit
         // so keys and redraws keep coming during a flood.
@@ -349,6 +351,21 @@ async fn event_loop(term: &mut DefaultTerminal, mut sess: Session, theme: Theme)
                     }
                     let after = app.on_exec(e);
                     if finished && app.quitting {
+                        return match broken.take() {
+                            Some(e) => Err(e.into()),
+                            None => Ok(1),
+                        };
+                    }
+                    cmds.extend(after);
+                }
+                AppEvent::ExecClosed => {
+                    exec_rx = None;
+                    if let Some(k) = keepalive.take() {
+                        k.abort();
+                    }
+                    drop(askpass.take());
+                    let after = app.on_exec_closed();
+                    if app.quitting {
                         return match broken.take() {
                             Some(e) => Err(e.into()),
                             None => Ok(1),
@@ -587,8 +604,6 @@ fn start_run(
     shutdown: &Shutdown,
 ) -> exec::EventRx {
     let (ctl_tx, ctl_rx) = watch::channel(Control::default());
-    let done = Arc::new(AtomicBool::new(false));
-    *shutdown.run.lock().unwrap() = Some((ctl_tx.clone(), done.clone()));
     let (etx, erx) = exec::events();
     let ctx = sess.exec_ctx(command, true);
     let run_id = ctx.run_id.clone();
@@ -601,14 +616,33 @@ fn start_run(
     };
     app.state = Some(st.clone());
     let run = plan.clone();
-    tokio::spawn(async move {
+    spawn_run(shutdown, ctl_tx.clone(), async move {
         let _lock = lock;
-        let r = exec::execute(run, ctx, st, etx, ctl_rx).await;
-        done.store(true, Ordering::SeqCst);
-        r
+        let _ = exec::execute(run, ctx, st, etx, ctl_rx).await;
     });
     app.start_run(plan, run_id, Some(ctl_tx));
     erx
+}
+
+/// Marks a run task done on drop, including when it unwinds on a panic.
+struct DoneGuard(Arc<AtomicBool>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+fn spawn_run<F>(shutdown: &Shutdown, ctl_tx: watch::Sender<Control>, fut: F) -> JoinHandle<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let done = Arc::new(AtomicBool::new(false));
+    *shutdown.run.lock().unwrap() = Some((ctl_tx, done.clone()));
+    tokio::spawn(async move {
+        let _done = DoneGuard(done);
+        fut.await;
+    })
 }
 
 fn save_bundle(
@@ -728,5 +762,23 @@ mod tests {
         }
         let disk = State::load(&paths).unwrap().unwrap();
         assert_eq!(disk.bundles, vec!["base", "ai-agents", "shell", "editors"]);
+    }
+
+    #[tokio::test]
+    async fn panicking_run_task_still_settles_shutdown() {
+        let shutdown = Shutdown::default();
+        let (ctl_tx, _ctl_rx) = watch::channel(Control::default());
+        let (etx, erx) = exec::events();
+        let mut exec_rx = Some(erx);
+        let handle = spawn_run(&shutdown, ctl_tx, async move {
+            let _etx = etx;
+            panic!("boom");
+        });
+        assert!(handle.await.unwrap_err().is_panic());
+        assert!(
+            shutdown.settled(),
+            "shutdown stayed unsettled after run task panicked"
+        );
+        assert!(next_exec(&mut exec_rx).await.is_none());
     }
 }

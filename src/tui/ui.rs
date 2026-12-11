@@ -3292,4 +3292,23 @@ mod tests {
             "selection was lost"
         );
     }
+
+    #[test]
+    fn run_ended_without_finished_shows_message_and_dashboard_hint() {
+        let mut a = app();
+        let plan = a.make_plan(&["codex".into()]);
+        a.start_run(plan, "r1".into(), None);
+        a.on_exec(crate::exec::Event::UnitStarted(0));
+        a.on_exec_closed();
+        let s = render(&a, 140, 40);
+        for needle in [
+            "run finished",
+            "run ended unexpectedly",
+            "Dashboard: enter",
+            "Quit: q",
+            "The run stopped unexpectedly before finishing",
+        ] {
+            assert!(s.contains(needle), "missing {needle:?} in\n{s}");
+        }
+    }
 }
