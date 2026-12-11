@@ -806,8 +806,16 @@ mod tests {
         lock.mark_run("20261128-120000");
         assert_eq!(active_run(&paths).as_deref(), Some("20261128-120000"));
         drop(lock);
-        // The id stays in the file, but nobody holds the lock: that run is over.
-        assert_eq!(active_run(&paths), None);
+        // The id stays in the file, but nobody holds the lock: that run is over. (A child that
+        // another test forks at this moment holds a copy of the lock until it execs.)
+        let over = (0..400).any(|_| {
+            let none = active_run(&paths).is_none();
+            if !none {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            none
+        });
+        assert!(over);
         // The next holder empties it.
         let lock = RunLock::acquire(&paths, &facts).unwrap();
         assert_eq!(active_run(&paths), None);
