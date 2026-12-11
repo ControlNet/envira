@@ -1,7 +1,7 @@
 name: Release to PyPI
 
 # A push to main deploys boot.controlnet.space (scripts, catalog.toml, binaries). A `v*` tag also
-# publishes the wheels (Linux x86_64 / aarch64, macOS arm64) to PyPI, the crate to crates.io, and
+# publishes the wheels (Linux x86_64 / aarch64, macOS arm64 / x86_64) to PyPI, the crate to crates.io, and
 # creates the GitHub release that envira.sh and cargo binstall install from; its version must match
 # Cargo.toml. Trusted publishing is bound to the workflow file name, and on PyPI also to the
 # `pypi` / `testpypi` environments.
@@ -171,7 +171,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-15]
+        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-15, macos-15-intel]
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Wait for PyPI to update
@@ -194,7 +194,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-latest, macos-15]
+        runner: [ubuntu-latest, macos-15, macos-15-intel]
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: cargo-bins/cargo-binstall@4d49f1d1ac88532b821c23d8f99c7ead3753d536 # v1.29.0

@@ -75,11 +75,17 @@ jobs:
         run: cargo binstall -y --disable-strategies compile cargo-deny
       - run: cargo deny --locked check advisories
 
-  # Apple Silicon: lints and unit tests, then installs on the runner itself (no containers on
-  # macOS; each job gets a fresh VM).
+  # macOS (Apple Silicon and Intel): lints and unit tests, then installs on the runner itself
+  # (no containers on macOS; each job gets a fresh VM).
   macos:
-    name: macOS (aarch64)
-    runs-on: macos-15
+    name: macOS (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: aarch64, runner: macos-15 }
+          - { arch: x86_64, runner: macos-15-intel }
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2

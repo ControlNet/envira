@@ -2,7 +2,7 @@
 # Runs on a GitHub macOS runner itself: macOS has no containers, but every job gets a fresh VM.
 # The image is not a clean Mac (Homebrew and many tools are preinstalled), so the tools to
 # install are picked from those it lacks, and preinstalled ones test adoption. envira runs with a
-# bare PATH, as on a new Mac where /opt/homebrew/bin is not on PATH yet.
+# bare PATH, as on a new Mac where Homebrew's bin dir is not on PATH yet.
 # ENVIRA_BIN: the binary to test (default target/release/envira).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -25,13 +25,43 @@ echo "status took $(($(date +%s) - start))s"
 # Tools from the catalog that the image lacks (installed through Homebrew), and one tool that
 # Homebrew installed outside envira (adoptable).
 read -r -a picked < <(python3 - "$tmp/status.json" <<'PY'
-import json, sys
+import json, platform, subprocess, sys
 st = {i["id"]: i for i in json.load(open(sys.argv[1]))}
 assert st["homebrew"]["present"], st["homebrew"]
 for i in ("docker", "libatomic", "default-shell"):
     assert st[i]["label"] == "not_applicable", (i, st[i]["label"], st[i]["reason"])
-want = ["lazygit", "dust", "duf", "zoxide", "gping", "procs", "xh", "viu", "scc", "lsd", "fd", "bat"]
-missing = [i for i in want if not st[i]["present"]][:4]
+want = [
+    "lazygit", "dust", "duf", "zoxide", "gping", "procs", "xh", "viu", "scc", "lsd", "fd", "bat",
+    "micro", "ctop", "dive", "lazydocker", "screenfetch",
+]
+cand = [i for i in want if not st[i]["present"]]
+if platform.machine() == "x86_64" and cand:
+    # Homebrew stopped building new Intel bottles, so prefer formulae that still have a
+    # compatible Intel bottle instead of compiling Go/Rust toolchains from source in CI.
+    ver = int(platform.mac_ver()[0].split(".")[0])
+    compat = {
+        k
+        for k, v in [
+            ("big_sur", 11),
+            ("monterey", 12),
+            ("ventura", 13),
+            ("sonoma", 14),
+            ("sequoia", 15),
+            ("tahoe", 26),
+        ]
+        if v <= ver
+    } | {"all"}
+    info = json.loads(subprocess.check_output(["brew", "info", "--json=v2", *cand]))
+    bottled = {
+        f["name"]
+        for f in info.get("formulae", [])
+        if not f.get("dependencies")
+        and compat.intersection(
+            ((f.get("bottle") or {}).get("stable") or {}).get("files") or {}
+        )
+    }
+    cand = [i for i in cand if i in bottled] or cand
+missing = cand[:4]
 assert len(missing) >= 2, f"the image has almost everything: {missing}"
 print(" ".join(missing))
 PY
