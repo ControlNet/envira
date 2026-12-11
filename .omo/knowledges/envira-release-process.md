@@ -29,7 +29,7 @@
 
 ## Checking that it went out
 
-- A tag push also starts `Lagacy Test` (`lagacy_test.yaml`), so `gh run list --branch vX.Y.Z` can
+- A tag push also starts `Legacy Test` (`legacy_test.yaml`), so `gh run list --branch vX.Y.Z` can
   return it first; watch the run whose `workflowName` is `Release to PyPI` (34 jobs for 0.1.6).
 
 ```bash

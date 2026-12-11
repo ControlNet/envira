@@ -7,8 +7,14 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 class TestCiWorkflows(unittest.TestCase):
     def test_legacy_ci_includes_supported_ubuntu_integration_matrix(self):
-        workflow = REPO_ROOT / ".github" / "workflows" / "lagacy_test.yaml"
+        self.assertFalse((REPO_ROOT / ".github" / "workflows" / "lagacy_test.yaml").exists())
+        workflow = REPO_ROOT / ".github" / "workflows" / "legacy_test.yaml"
         workflow_text = workflow.read_text()
+
+        self.assertIn("name: Legacy Test", workflow_text)
+        self.assertIn("group: legacy-${{ github.ref }}", workflow_text)
+        self.assertIn("'.github/workflows/legacy_test.yaml'", workflow_text)
+        self.assertNotIn("lagacy", workflow_text.lower())
 
         ubuntu_versions = ("22.04", "24.04", "26.04")
 

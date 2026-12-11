@@ -1,4 +1,4 @@
-name: Lagacy Test
+name: Legacy Test
 # The legacy scripts install from upstream, so they also run weekly to catch breakage that
 # comes without a change here.
 on:
@@ -11,17 +11,17 @@ on:
       - 'run_user.sh'
       - 'verify.sh'
       - '.github/integration-test/**'
-      - '.github/workflows/lagacy_test.yaml'
+      - '.github/workflows/legacy_test.yaml'
   pull_request:
     paths:
       - 'run.sh'
       - 'run_user.sh'
       - 'verify.sh'
       - '.github/integration-test/**'
-      - '.github/workflows/lagacy_test.yaml'
+      - '.github/workflows/legacy_test.yaml'
         
 concurrency:
-  group: lagacy-${{ github.ref }}
+  group: legacy-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:

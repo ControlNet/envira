@@ -35,7 +35,7 @@ concurrency:
 permissions:
   contents: read
 
-# The legacy scripts (run.sh, run_user.sh) are tested by lagacy_test.yaml when they change.
+# The legacy scripts (run.sh, run_user.sh) are tested by legacy_test.yaml when they change.
 jobs:
   test:
     uses: ./.github/workflows/test.yaml

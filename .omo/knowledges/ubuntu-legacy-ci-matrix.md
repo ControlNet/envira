@@ -1,6 +1,6 @@
 # Ubuntu legacy CI matrix
 
-The legacy integration workflow is `.github/workflows/lagacy_test.yaml`. It builds Dockerfiles from `.github/integration-test/Dockerfile-${{ matrix.os }}-${{ matrix.mode }}` and runs either `run.sh` or `run_user.sh` followed by `/workspace/verify.sh` inside the container.
+The legacy integration workflow is `.github/workflows/legacy_test.yaml`. It builds Dockerfiles from `.github/integration-test/Dockerfile-${{ matrix.os }}-${{ matrix.mode }}` and runs either `run.sh` or `run_user.sh` followed by `/workspace/verify.sh` inside the container.
 
 The Ubuntu matrix is intentionally explicit: `ubuntu22.04`, `ubuntu24.04`, and `ubuntu26.04`, each with `sudo` and `user` modes. Each matrix entry must have a matching Dockerfile named `Dockerfile-ubuntu{version}-{mode}` with `FROM ubuntu:{version}`.
 
