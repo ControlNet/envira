@@ -1659,6 +1659,12 @@ fn plan_view(f: &mut Frame, area: Rect, app: &App, t: &Theme) {
                 Span::raw(v.clone()),
             ]));
         }
+        if let Some(n) = &u.notes {
+            lines.push(Line::from(vec![
+                Span::styled("notes ", t.s(t.dim)),
+                Span::raw(n.clone()),
+            ]));
+        }
         lines.push(Line::from(vec![
             Span::styled("log ", t.s(t.dim)),
             Span::raw(format!("logs/<run>/{}.log", u.id)),
@@ -2417,6 +2423,22 @@ mod tests {
         a.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let s = render(&a, 140, 40);
         assert!(s.contains("1 update") && !s.contains("0 configs"), "{s}");
+    }
+
+    #[test]
+    fn the_plan_links_an_update_to_its_release_notes() {
+        let mut a = app();
+        let mut plan = a.make_plan(&["codex".into()]);
+        let i = plan.units.iter().position(|u| u.id == "codex").unwrap();
+        plan.units[i].notes = Some("https://github.com/openai/codex/releases/latest".into());
+        a.plan_cursor = i;
+        a.plan = Some((plan, "update · 1 item".into()));
+        a.screen = Screen::Plan;
+        let s = render(&a, 140, 40);
+        assert!(
+            s.contains("notes https://github.com/openai/codex/releases/latest"),
+            "{s}"
+        );
     }
 
     #[test]

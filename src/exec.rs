@@ -1612,6 +1612,7 @@ mod tests {
             deps: deps.iter().map(|d| d.to_string()).collect(),
             reason: "requested".into(),
             expect: None,
+            notes: None,
             resumed: vec![],
             route: String::new(),
         }

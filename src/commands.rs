@@ -1366,6 +1366,9 @@ pub fn print_plan(plan: &Plan, sess: &Session) {
                 u.scope.to_string(),
                 u.reason
             );
+            if let Some(n) = &u.notes {
+                println!("        notes {n}");
+            }
             for s in &u.steps {
                 match &s.cmd {
                     Some(c) => println!("        $ {}", c.lines().next().unwrap_or("")),

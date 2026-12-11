@@ -73,6 +73,17 @@ pub fn query_for(
     })())
 }
 
+/// The release notes of a tool whose latest version comes from its GitHub releases: the page
+/// of the release an update installs.
+pub fn notes_url(q: &Expanded) -> Option<String> {
+    let repo = q
+        .http
+        .as_deref()?
+        .strip_prefix("https://api.github.com/repos/")?
+        .strip_suffix("/releases/latest")?;
+    Some(format!("https://github.com/{repo}/releases/latest"))
+}
+
 /// Value at a dotted path (`crate.max_stable_version`, `0.version`) of a JSON text, as a
 /// string. Only the value at the path is built: some answers are large (the anaconda.org
 /// package API returns 11 MB for conda), and a whole `serde_json::Value` of them took ~60 MB.
@@ -368,6 +379,25 @@ fn apt_lists_behind() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notes_link_the_github_releases_a_query_reads() {
+        let q = |http: &str| Expanded {
+            cmd: None,
+            http: Some(http.into()),
+            json: Some("tag_name".into()),
+            regex: None,
+        };
+        assert_eq!(
+            notes_url(&q(
+                "https://api.github.com/repos/sharkdp/bat/releases/latest"
+            ))
+            .as_deref(),
+            Some("https://github.com/sharkdp/bat/releases/latest")
+        );
+        assert_eq!(notes_url(&q("https://registry.npmjs.org/pm2/latest")), None);
+        assert_eq!(notes_url(&q("https://api.github.com/repos/a/b/tags")), None);
+    }
     use crate::catalog::load::{embedded_layer, load};
     use crate::runner::fake::FakeRunner;
     use crate::state::Scope;

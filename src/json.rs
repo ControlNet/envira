@@ -170,6 +170,7 @@ mod tests {
             deps: vec![],
             reason: "requested".into(),
             expect: None,
+            notes: None,
             resumed: vec![],
             route: String::new(),
             entry: String::new(),

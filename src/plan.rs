@@ -194,6 +194,9 @@ pub struct Unit {
     /// Version an update is expected to reach (the latest known).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expect: Option<String>,
+    /// An update's release notes, when the tool's latest version comes from GitHub releases.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
     /// Steps an earlier run got through, left out of `steps` (a retried revert): this run's
     /// record counts them as done too, so a second retry does not run them again.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -932,6 +935,9 @@ impl<'a> Planner<'a> {
                         deps,
                         reason: t.reason.clone(),
                         expect: t.expect.clone(),
+                        notes: crate::latest::query_for(self.cat, self.facts, &t.id, &t.route)
+                            .and_then(Result::ok)
+                            .and_then(|q| crate::latest::notes_url(&q)),
                         resumed: vec![],
                         route: String::new(),
                         entry: t.route.key.clone(),
@@ -1062,6 +1068,7 @@ impl<'a> Planner<'a> {
             deps: in_plan,
             reason,
             expect: None,
+            notes: None,
             resumed: vec![],
         });
     }
@@ -1163,6 +1170,7 @@ impl<'a> Planner<'a> {
                 deps: vec![],
                 reason: "requested".into(),
                 expect: None,
+                notes: None,
                 resumed,
                 route: String::new(),
             });
@@ -1747,6 +1755,7 @@ mod tests {
             deps: vec![],
             reason: "requested".into(),
             expect: None,
+            notes: None,
             resumed: vec![],
             route: String::new(),
         };
@@ -1819,6 +1828,7 @@ mod tests {
             deps: vec![],
             reason: "requested".into(),
             expect: None,
+            notes: None,
             resumed: vec![],
             route: String::new(),
         };
@@ -1955,6 +1965,7 @@ mod tests {
                 deps: vec![],
                 reason: "retry".into(),
                 expect: None,
+                notes: None,
                 resumed: vec![],
                 route: String::new(),
             }],
@@ -2174,6 +2185,20 @@ mod tests {
         assert_eq!(plan.units[2].deps, vec!["nodejs"]);
         assert_eq!(node.action, Action::Update);
         assert!(plan.units.iter().all(|u| u.reason == "outdated"));
+        // A tool whose latest version comes from its GitHub releases links their notes.
+        let notes = |id: &str| {
+            plan.units
+                .iter()
+                .find(|u| u.id == id)
+                .unwrap()
+                .notes
+                .clone()
+        };
+        assert_eq!(
+            notes("bat").as_deref(),
+            Some("https://github.com/sharkdp/bat/releases/latest")
+        );
+        assert_eq!(notes("codex"), None);
     }
 
     #[test]
