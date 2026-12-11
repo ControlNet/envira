@@ -42,7 +42,7 @@ envira install full        # a bundle: installs it, and this machine follows it
 envira install             # later: whatever the followed bundles miss (new catalog items too)
 envira install bat yazi    # some tools or configs, with their dependencies (not followed)
 envira plan                # what `envira install` would do, without doing it
-envira update              # update outdated tools in place, with links to release notes
+envira update              # update outdated tools in place (GitHub tools link their release notes)
 envira retry               # retry what failed or was blocked in the last run
 envira self-update         # update envira itself (--check, --version 0.1.1 to go back)
 envira log / explain <id>  # logs of the last run; why an item has its status
@@ -98,8 +98,9 @@ Bundles (`envira install <bundle>`):
 - macOS: install [Homebrew](https://brew.sh) first; envira uses it for most tools and does not
   install it itself. Without it, only tools with another route (cargo, pipx, npm, vendor scripts)
   are available. Linux-only items (Docker, the default-shell and sysctl configs) show as n/a.
-  Homebrew has stopped publishing prebuilt Intel packages for most formulae, so on an Intel
-  Mac it builds them from source and installs take much longer.
+  On Intel Macs envira itself runs, but Homebrew no longer publishes Intel packages for most
+  formulae, compilers included: `brew install bat` there first builds Rust from source, which
+  can take hours. Tools with a cargo, pipx, npm or vendor-script route avoid that.
 - envira uses the catalog published at `boot.controlnet.space/envira/catalog.toml`, so new tools
   arrive without a new release. It is cached for an hour, and it falls back to the cache and
   then to the catalog built into the binary. `--no-remote` uses only the built-in one.
