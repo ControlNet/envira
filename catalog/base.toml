@@ -42,6 +42,15 @@ install = [
   { method = "zypper", package = "curl" },
 ]
 
+[tools.openssl]
+desc = "TLS toolkit (the omp installer verifies its download with it)"
+install = [
+  { method = "apt", package = "openssl" },
+  { method = "dnf", package = "openssl" },
+  { method = "pacman", package = "openssl" },
+  { method = "zypper", package = "openssl" },
+]
+
 [tools.wget]
 desc = "HTTP/FTP downloader"
 install = [
@@ -270,7 +279,7 @@ install = [
 name = "Base"
 desc = "Distribution packages every machine gets"
 items = [
-  "homebrew", "git", "git-lfs", "curl", "wget", "zsh", "vim", "tmux", "screen", "build-tools", "python3",
+  "homebrew", "git", "git-lfs", "curl", "wget", "openssl", "zsh", "vim", "tmux", "screen", "build-tools", "python3",
   "unzip", "p7zip", "xsel", "mosh", "nmap", "iperf3", "iputils-ping", "net-tools", "pciutils",
   "openssh-server", "libfuse2", "fontconfig", "apt-tools", "yay",
 ]

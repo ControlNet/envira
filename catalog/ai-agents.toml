@@ -56,7 +56,8 @@ install = [{ run = "bun add -g @openchamber/web", depends = ["bun"], latest = { 
 
 [tools.omp]
 desc = "omp agent CLI"
-depends = ["curl"]
+# The installer checks the release signature with openssl.
+depends = ["curl", "openssl"]
 # The build service the installer downloads from; the version is the same on every target.
 install = [{ method = "script", url = "https://omp.sh/install", latest = { http = "https://build.stencil.so/api/products/omp/latest/linux-x86_64?channel=stable", json = "build.version" } }]
 
