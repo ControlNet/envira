@@ -26,6 +26,14 @@ class TestCiWorkflows(unittest.TestCase):
                 self.assertTrue(dockerfile.exists(), f"missing {dockerfile}")
                 self.assertIn(f"FROM ubuntu:{version}", dockerfile.read_text())
 
+    def test_legacy_ci_retries_container_run_once_and_keeps_schedule(self):
+        workflow_text = (REPO_ROOT / ".github" / "workflows" / "legacy_test.yaml").read_text()
+
+        self.assertIn("schedule:", workflow_text)
+        self.assertIn("cron: '17 3 * * 1'", workflow_text)
+        self.assertIn("for attempt in 1 2; do", workflow_text)
+        self.assertIn('if [ "$attempt" -eq 2 ]; then', workflow_text)
+
     def test_rust_workflow_checks_advisories_locks_cargo_and_runs_weekly(self):
         workflow_text = (REPO_ROOT / ".github" / "workflows" / "rust.yaml").read_text()
 

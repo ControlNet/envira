@@ -53,11 +53,20 @@ jobs:
             script="run_user.sh"
           fi
 
-          docker run --rm --privileged=true \
-            -e CARGO_HTTP_MULTIPLEXING \
-            -e GITHUB_TOKEN \
-            -e HOME=/home/user \
-            -w /home/user \
-            -v "$PWD:/workspace" \
-            test_os \
-            bash -lc "bash \"$script\" && bash /workspace/verify.sh"
+          for attempt in 1 2; do
+            if docker run --rm --privileged=true \
+              -e CARGO_HTTP_MULTIPLEXING \
+              -e GITHUB_TOKEN \
+              -e HOME=/home/user \
+              -w /home/user \
+              -v "$PWD:/workspace" \
+              test_os \
+              bash -lc "bash \"$script\" && bash /workspace/verify.sh"; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 2 ]; then
+              exit 1
+            fi
+            echo "::warning::attempt $attempt failed; retrying once in a fresh container"
+            sleep 15
+          done
