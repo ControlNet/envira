@@ -76,4 +76,14 @@ class TestCiWorkflows(unittest.TestCase):
             combined,
         )
 
+    def test_release_web_checks_catalog_against_all_supported_releases(self):
+        workflow_text = (REPO_ROOT / ".github" / "workflows" / "release_web.yaml").read_text()
+
+        self.assertNotIn("--limit 1", workflow_text)
+        self.assertIn("gh api --paginate", workflow_text)
+        self.assertIn("min_envira", workflow_text)
+        self.assertIn("tests/catalog-compat.sh", workflow_text)
+        self.assertIn("for tag in $tags; do", workflow_text)
+
+
 

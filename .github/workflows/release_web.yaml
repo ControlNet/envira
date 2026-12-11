@@ -44,21 +44,43 @@ jobs:
         echo "boot.controlnet.space" > ~/dist/CNAME
         ls -lR ~/dist/files ~/dist/envira
 
-    # Released envira read this catalog within the hour: the latest release must load it, unless
-    # its min_envira is newer. Nothing to check before the first release.
-    - name: The latest release can use the catalog
+    # Released envira read this catalog within the hour: every release at or above min_envira
+    # must load it. Nothing to check before the first release.
+    - name: Supported releases can use the catalog
       env:
         GH_TOKEN: ${{ github.token }}
       run: |
-        latest=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases \
-          --limit 1 --json tagName --jq '.[0].tagName // ""')
-        if [ -z "$latest" ]; then
+        catalog=~/dist/envira/catalog.toml
+        min=$(sed -n '/^min_envira = "/{s/^min_envira = "\(.*\)"$/\1/p;q;}' "$catalog")
+        tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+          --jq '.[] | select(.draft | not) | select(.prerelease | not) | .tag_name')
+        if [ -z "$tags" ]; then
           echo "::notice::no GitHub release yet; the catalog is not checked against one"
           exit 0
         fi
-        gh release download "$latest" --repo "$GITHUB_REPOSITORY" --pattern envira-x86_64-linux --dir ~/released
-        chmod 755 ~/released/envira-x86_64-linux
-        bash tests/catalog-compat.sh ~/released/envira-x86_64-linux ~/dist/envira/catalog.toml
+
+        checked=0
+        failed=0
+        for tag in $tags; do
+          ver=${tag#v}
+          if [ -n "$min" ] && [ "$min" != "$ver" ] &&
+            [ "$(printf '%s\n%s\n' "$min" "$ver" | sort -V | tail -n 1)" = "$min" ]; then
+            echo "skipping $tag (< min_envira $min)"
+            continue
+          fi
+          dir=~/released/$tag
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern envira-x86_64-linux --dir "$dir"
+          chmod 755 "$dir/envira-x86_64-linux"
+          if ! bash tests/catalog-compat.sh "$dir/envira-x86_64-linux" "$catalog"; then
+            failed=1
+          fi
+          checked=$((checked + 1))
+        done
+
+        if [ "$checked" -eq 0 ]; then
+          echo "::notice::catalog needs envira >= $min; no published release matches"
+        fi
+        exit "$failed"
 
     - name: Init git and commit
       env:
