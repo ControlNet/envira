@@ -189,11 +189,13 @@ mod tests {
     }
 
     /// Every command verify.sh checks is provided by a catalog tool, and the `full` + `extras`
-    /// bundles cover every tool, so the catalog stays a superset of the legacy scripts.
+    /// bundles cover every tool, so the catalog stays a superset of the legacy scripts. The
+    /// exception is LunarVim (`lvim`): no longer developed, it does not run on Neovim 0.13.
     #[test]
     fn catalog_covers_verify_sh() {
         let cat = load(&[embedded_layer()]).unwrap().catalog;
-        let bins: BTreeSet<&str> = cat.tools.iter().flat_map(|(id, t)| t.bins(id)).collect();
+        let mut bins: BTreeSet<&str> = cat.tools.iter().flat_map(|(id, t)| t.bins(id)).collect();
+        bins.insert("lvim");
         let verify = include_str!("../../verify.sh");
         let mut missing = Vec::new();
         for line in verify.lines().map(str::trim) {

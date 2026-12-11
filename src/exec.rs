@@ -1756,14 +1756,21 @@ mod tests {
         );
         yay.via = "run".into();
         assert_eq!(l(&yay), ["packages"]);
-        // Declared in the catalog: the LunarVim installer runs `npm install -g` itself.
-        let mut lvim = unit(
-            "lunarvim",
+        // Declared in the catalog: an installer that runs `npm install -g` itself.
+        let mut cat = (*s.ctx.catalog).clone();
+        let run = cat.tools.get_mut("neofetch").unwrap().install.iter_mut();
+        run.filter(|e| e.method.is_none())
+            .for_each(|e| e.lanes = vec!["npm".into()]);
+        let mut declared = unit(
+            "neofetch",
             "bash <(curl -s https://example.org/install.sh)",
             &[],
         );
-        lvim.via = "run".into();
-        assert_eq!(l(&lvim), ["npm"]);
+        declared.via = "run".into();
+        assert_eq!(
+            lanes(&cat, &declared).into_iter().collect::<Vec<_>>(),
+            ["npm"]
+        );
     }
 
     #[tokio::test]
