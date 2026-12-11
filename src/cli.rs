@@ -65,6 +65,9 @@ pub enum Command {
     /// on this machine. Without arguments: whatever the kept bundles miss.
     Install {
         items: Vec<String>,
+        /// Read bundles and items to install from a selection file (`envira export`).
+        #[arg(long, value_name = "FILE", conflicts_with = "items")]
+        from: Option<PathBuf>,
         /// Reinstall even when already present.
         #[arg(long)]
         force: bool,
@@ -145,6 +148,14 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Export the bundles and items managed on this machine.
+    Export {
+        /// File to write instead of stdout.
+        file: Option<PathBuf>,
+        /// Print JSON instead of TOML.
+        #[arg(long)]
+        json: bool,
+    },
     /// Update envira itself, the way it was installed (release binary, pipx, uv, pip, cargo).
     SelfUpdate {
         /// Only say whether a newer release exists (exit 1 when there is one).
@@ -205,7 +216,8 @@ impl Command {
             | Command::Plan { json, .. }
             | Command::Log { json, .. }
             | Command::Explain { json, .. }
-            | Command::Doctor { json } => *json,
+            | Command::Doctor { json }
+            | Command::Export { json, .. } => *json,
             Command::Install { run, .. }
             | Command::Update { run, .. }
             | Command::Retry { run }

@@ -1,10 +1,12 @@
 //! Headless commands.
 
+use std::collections::BTreeSet;
 use std::io::{IsTerminal, Write};
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::app::{self, Session};
@@ -1729,6 +1731,147 @@ impl Printer {
     }
 }
 
+// ------------------------------------------------------------------------------------------------
+// export / install --from
+// ------------------------------------------------------------------------------------------------
+
+const EXPORT_HEADER: &str = "# envira selection, written by `envira export`. Install it with `envira install --from <file>`.\n";
+
+/// A portable selection of bundles and standalone items (`envira export`, `envira install --from`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Selection {
+    #[serde(default)]
+    pub bundles: Vec<String>,
+    #[serde(default)]
+    pub items: Vec<String>,
+}
+
+impl Selection {
+    pub fn from_state(state: &State, catalog: &Catalog) -> Selection {
+        let mut bundles = Vec::new();
+        for b in &state.bundles {
+            if catalog.bundles.contains_key(b) && !bundles.contains(b) {
+                bundles.push(b.clone());
+            }
+        }
+        let in_bundles: BTreeSet<String> = bundles
+            .iter()
+            .flat_map(|b| catalog.bundle_items(b))
+            .collect();
+        let mut items = BTreeSet::new();
+        for (id, rec) in &state.tools {
+            if rec.installed_at.is_some()
+                && catalog.tools.contains_key(id)
+                && !in_bundles.contains(id)
+            {
+                items.insert(id.clone());
+            }
+        }
+        for (id, rec) in &state.configs {
+            if rec.applied && catalog.configs.contains_key(id) && !in_bundles.contains(id) {
+                items.insert(id.clone());
+            }
+        }
+        Selection {
+            bundles,
+            items: items.into_iter().collect(),
+        }
+    }
+
+    pub fn to_toml(&self) -> Result<String> {
+        Ok(format!("{EXPORT_HEADER}{}", toml::to_string(self)?))
+    }
+
+    pub fn parse(text: &str) -> Result<Selection> {
+        Ok(toml::from_str(text)?)
+    }
+
+    pub fn load(path: &Path) -> Result<Selection> {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        Self::parse(&text).with_context(|| format!("parsing {}", path.display()))
+    }
+
+    /// Splits the selection into ids known to `catalog` (bundles first, then items) and warning
+    /// messages for ids the catalog does not have.
+    pub fn resolve(&self, catalog: &Catalog) -> (Vec<String>, Vec<String>) {
+        let mut known = Vec::new();
+        let mut unknown = Vec::new();
+        for b in &self.bundles {
+            if catalog.bundles.contains_key(b) {
+                known.push(b.clone());
+            } else {
+                unknown.push(format!(
+                    "unknown bundle {b:?} (not in this catalog, skipped)"
+                ));
+            }
+        }
+        for id in &self.items {
+            if catalog.tools.contains_key(id) || catalog.configs.contains_key(id) {
+                known.push(id.clone());
+            } else {
+                unknown.push(format!(
+                    "unknown item {id:?} (not in this catalog, skipped)"
+                ));
+            }
+        }
+        (known, unknown)
+    }
+}
+
+pub fn export(sess: &Session, file: Option<&Path>, json: bool) -> Result<i32> {
+    let state = sess.state()?.unwrap_or_default();
+    let sel = Selection::from_state(&state, &sess.catalog);
+    match file {
+        Some(path) => {
+            let text = if json {
+                format!("{}\n", serde_json::to_string_pretty(&sel)?)
+            } else {
+                sel.to_toml()?
+            };
+            crate::files::replace(path, text.as_bytes(), None)
+                .with_context(|| format!("writing {}", path.display()))?;
+        }
+        None if json => crate::json::print(&sel)?,
+        None => {
+            let text = sel.to_toml()?;
+            let mut out = std::io::stdout().lock();
+            out.write_all(text.as_bytes())
+                .and_then(|_| out.flush())
+                .map_err(|e| anyhow::anyhow!("writing the output: {e}"))?;
+        }
+    }
+    Ok(0)
+}
+
+pub async fn install_from(sess: &Session, path: &Path, force: bool, opts: &RunOpts) -> Result<i32> {
+    let sel = Selection::load(path)?;
+    let (known, unknown) = sel.resolve(&sess.catalog);
+    for w in &unknown {
+        if opts.json {
+            crate::json::emit(&crate::json::notice(w));
+        } else {
+            println!("warning: {w}");
+        }
+    }
+    if known.is_empty() {
+        if !unknown.is_empty() {
+            return Err(crate::json::coded(
+                "unknown_item",
+                format!("no known bundles or items in {}", path.display()),
+            ));
+        }
+        if opts.json {
+            crate::json::emit(&crate::json::plan_event(&Plan::default(), &sess.facts));
+        } else {
+            println!("Nothing to do.");
+        }
+        return Ok(0);
+    }
+    install(sess, &known, force, opts).await
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1754,6 +1897,404 @@ mod tests {
             committed.trim_end(),
             super::schema_json(),
             "run `cargo run -- catalog schema > catalog/schema.json`"
+        );
+    }
+
+    fn tool_rec(installed: bool) -> crate::state::ToolRecord {
+        crate::state::ToolRecord {
+            method: Some("run".into()),
+            entry: None,
+            scope: Some(crate::state::Scope::User),
+            version: installed.then(|| "1.0.0".into()),
+            installed_at: installed.then(|| "2026-12-11T00:00:00Z".into()),
+            last_result: if installed {
+                crate::state::LastResult::Ok
+            } else {
+                crate::state::LastResult::Failed
+            },
+            last_error: (!installed).then(|| "failed".into()),
+            last_run: Some("20261211-000000".into()),
+        }
+    }
+
+    fn config_rec(applied: bool) -> crate::state::ConfigRecord {
+        crate::state::ConfigRecord {
+            applied,
+            changed: Some(vec![]),
+            applied_at: applied.then(|| "2026-12-11T00:00:00Z".into()),
+            last_result: crate::state::LastResult::Ok,
+            last_error: None,
+            last_run: Some("20261211-000000".into()),
+        }
+    }
+
+    fn scratch_paths(root: &std::path::Path) -> crate::state::Paths {
+        crate::state::Paths {
+            state_dir: root.join("state"),
+            config_dir: root.join("config"),
+            cache_dir: root.join("cache"),
+        }
+    }
+
+    fn test_catalog() -> crate::catalog::Catalog {
+        let src = crate::catalog::load::Source {
+            name: "test.toml".into(),
+            text: r#"
+schema = 1
+
+[tools.alpha]
+detect = { cmd = "test -f alpha" }
+install = [{ run = "install-alpha" }]
+
+[tools.beta]
+detect = { cmd = "test -f beta" }
+install = [{ run = "install-beta" }]
+
+[configs.cfg]
+check = "test -f cfg"
+apply = "apply-cfg"
+revert = "revert-cfg"
+
+[bundles.core]
+name = "Core"
+items = ["alpha"]
+"#
+            .into(),
+        };
+        let layer = crate::catalog::load::Layer {
+            label: "test".into(),
+            sources: vec![src],
+        };
+        crate::catalog::load::load(&[layer]).unwrap().catalog
+    }
+
+    #[test]
+    fn export_from_state_selects_bundles_and_standalone_items() {
+        let cat = crate::catalog::load::load(&[crate::catalog::load::embedded_layer()])
+            .unwrap()
+            .catalog;
+        let mut st = crate::state::State {
+            bundles: vec!["extras".into(), "secrets".into(), "retired-bundle".into()],
+            include: vec!["fd".into()],
+            exclude: vec!["bat".into()],
+            ..Default::default()
+        };
+        // Managed outside followed bundles: listed.
+        st.tools.insert("yazi".into(), tool_rec(true));
+        st.tools.insert("bat".into(), tool_rec(true));
+        // Managed inside a followed bundle (`secrets`): omitted.
+        st.tools.insert("infisical".into(), tool_rec(true));
+        // Failed install (`installed_at: None`): omitted.
+        st.tools.insert("ripgrep".into(), tool_rec(false));
+        // Removed from catalog: omitted.
+        st.tools.insert("lunarvim".into(), tool_rec(true));
+        // Applied config outside followed bundles: listed.
+        st.configs.insert("zellij-config".into(), config_rec(true));
+        // Applied config inside a followed bundle (`secrets`): omitted.
+        st.configs.insert("ienv".into(), config_rec(true));
+        // Reverted / not applied config: omitted.
+        st.configs.insert("tmux-colors".into(), config_rec(false));
+        // Removed config: omitted.
+        st.configs.insert("gone-config".into(), config_rec(true));
+
+        let sel = super::Selection::from_state(&st, &cat);
+        assert_eq!(sel.bundles, vec!["extras", "secrets"]);
+        assert_eq!(sel.items, vec!["bat", "yazi", "zellij-config"]);
+
+        // Nested bundles (`full` includes `terminal`, which includes `bat`): omitted from `items`.
+        let mut nested = crate::state::State {
+            bundles: vec!["full".into()],
+            ..Default::default()
+        };
+        nested.tools.insert("bat".into(), tool_rec(true));
+        nested.tools.insert("neofetch".into(), tool_rec(true));
+        let sel = super::Selection::from_state(&nested, &cat);
+        assert_eq!(sel.bundles, vec!["full"]);
+        assert_eq!(sel.items, vec!["neofetch"]);
+    }
+
+    #[test]
+    fn export_toml_and_json_round_trip() {
+        let sel = super::Selection {
+            bundles: vec!["full".into(), "extras".into()],
+            items: vec!["bat".into(), "zellij-config".into()],
+        };
+        let toml = sel.to_toml().unwrap();
+        assert_eq!(
+            toml,
+            concat!(
+                "# envira selection, written by `envira export`. Install it with `envira install --from <file>`.\n",
+                "bundles = [\"full\", \"extras\"]\n",
+                "items = [\"bat\", \"zellij-config\"]\n",
+            )
+        );
+        assert_eq!(super::Selection::parse(&toml).unwrap(), sel);
+        assert_eq!(
+            serde_json::to_value(&sel).unwrap(),
+            serde_json::json!({
+                "bundles": ["full", "extras"],
+                "items": ["bat", "zellij-config"],
+            })
+        );
+
+        // Partial files (only bundles or only items, or empty) are accepted.
+        assert_eq!(
+            super::Selection::parse("bundles = [\"shell\"]\n").unwrap(),
+            super::Selection {
+                bundles: vec!["shell".into()],
+                items: vec![],
+            }
+        );
+        assert_eq!(
+            super::Selection::parse("").unwrap(),
+            super::Selection::default()
+        );
+
+        // Invalid TOML and unknown keys error naming the file.
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("bad.toml");
+        std::fs::write(&bad, "bundles = [\n").unwrap();
+        let err = super::Selection::load(&bad).unwrap_err();
+        assert!(format!("{err:#}").contains("bad.toml"), "{err:#}");
+
+        let extra = dir.path().join("extra.toml");
+        std::fs::write(&extra, "bundles = []\nhostname = \"workstation\"\n").unwrap();
+        let err = super::Selection::load(&extra).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("extra.toml"), "{msg}");
+        assert!(msg.contains("unknown field"), "{msg}");
+    }
+
+    #[test]
+    fn export_writes_toml_and_json_files_from_scratch_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let facts = crate::facts::Facts::sample(dir.path()).without_sudo();
+        let paths = scratch_paths(dir.path());
+        let cat = test_catalog();
+        let mut st = crate::state::State {
+            bundles: vec!["core".into()],
+            ..Default::default()
+        };
+        st.tools.insert("alpha".into(), tool_rec(true));
+        st.tools.insert("beta".into(), tool_rec(true));
+        st.configs.insert("cfg".into(), config_rec(true));
+        st.save(&paths, &facts).unwrap();
+
+        let runner = std::sync::Arc::new(crate::runner::fake::FakeRunner::default());
+        let sess = crate::app::Session::fake(cat, facts, paths, runner);
+
+        let out_toml = dir.path().join("machine.toml");
+        assert_eq!(super::export(&sess, Some(&out_toml), false).unwrap(), 0);
+        assert_eq!(
+            super::Selection::load(&out_toml).unwrap(),
+            super::Selection {
+                bundles: vec!["core".into()],
+                items: vec!["beta".into(), "cfg".into()],
+            }
+        );
+
+        let out_json = dir.path().join("machine.json");
+        assert_eq!(super::export(&sess, Some(&out_json), true).unwrap(), 0);
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out_json).unwrap()).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"bundles": ["core"], "items": ["beta", "cfg"]})
+        );
+    }
+
+    #[tokio::test]
+    async fn install_from_warns_on_unknown_and_installs_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let facts = crate::facts::Facts::sample(dir.path()).without_sudo();
+        let paths = scratch_paths(dir.path());
+        let cat = test_catalog();
+        let runner = std::sync::Arc::new(crate::runner::fake::FakeRunner::default());
+        runner
+            .rule("install-alpha", 0, "")
+            .on_install("install-alpha", "test -f alpha", "")
+            .rule("install-beta", 0, "")
+            .on_install("install-beta", "test -f beta", "")
+            .rule("apply-cfg", 0, "")
+            .on_install("apply-cfg", "test -f cfg", "");
+        let sess = crate::app::Session::fake(cat.clone(), facts, paths.clone(), runner.clone());
+
+        let sel_file = dir.path().join("selection.toml");
+        std::fs::write(
+            &sel_file,
+            concat!(
+                "bundles = [\"core\", \"retired-bundle\"]\n",
+                "items = [\"beta\", \"cfg\", \"lunarvim\"]\n",
+            ),
+        )
+        .unwrap();
+
+        let parsed = super::Selection::load(&sel_file).unwrap();
+        let (known, unknown) = parsed.resolve(&cat);
+        assert_eq!(known, vec!["core", "beta", "cfg"]);
+        assert_eq!(unknown.len(), 2);
+        assert!(unknown[0].contains("retired-bundle"));
+        assert!(unknown[1].contains("lunarvim"));
+
+        // Dry run touches neither state nor tools.
+        let dry = crate::cli::RunOpts {
+            yes: false,
+            dry_run: true,
+            quiet: true,
+            json: false,
+        };
+        assert_eq!(
+            super::install_from(&sess, &sel_file, false, &dry)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(sess.state().unwrap().is_none());
+        assert!(runner.ran().is_empty());
+
+        // Real run follows `core`, installs `alpha`, `beta` and applies `cfg`.
+        let opts = crate::cli::RunOpts {
+            yes: true,
+            dry_run: false,
+            quiet: true,
+            json: false,
+        };
+        assert_eq!(
+            super::install_from(&sess, &sel_file, false, &opts)
+                .await
+                .unwrap(),
+            0
+        );
+        let st = sess.state().unwrap().unwrap();
+        assert_eq!(st.bundles, vec!["core"]);
+        assert!(st.is_managed("alpha"));
+        assert!(st.is_managed("beta"));
+        assert!(st.configs["cfg"].applied);
+
+        // Exporting from the installed machine reproduces the known selection.
+        let reexported = dir.path().join("reexported.toml");
+        assert_eq!(super::export(&sess, Some(&reexported), false).unwrap(), 0);
+        assert_eq!(
+            super::Selection::load(&reexported).unwrap(),
+            super::Selection {
+                bundles: vec!["core".into()],
+                items: vec!["beta".into(), "cfg".into()],
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn install_from_all_unknown_fails_with_unknown_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let facts = crate::facts::Facts::sample(dir.path()).without_sudo();
+        let paths = scratch_paths(dir.path());
+        let runner = std::sync::Arc::new(crate::runner::fake::FakeRunner::default());
+        let sess = crate::app::Session::fake(test_catalog(), facts, paths, runner);
+
+        let sel_file = dir.path().join("unknown.toml");
+        std::fs::write(&sel_file, "bundles = [\"gone\"]\nitems = [\"lunarvim\"]\n").unwrap();
+        let opts = crate::cli::RunOpts {
+            yes: true,
+            dry_run: false,
+            quiet: true,
+            json: false,
+        };
+        let err = super::install_from(&sess, &sel_file, false, &opts)
+            .await
+            .unwrap_err();
+        assert_eq!(crate::json::code_of(&err), "unknown_item");
+        assert!(sess.state().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn install_from_empty_file_does_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let facts = crate::facts::Facts::sample(dir.path()).without_sudo();
+        let paths = scratch_paths(dir.path());
+        // Even when the machine already follows a bundle, an empty selection file installs nothing.
+        let st = crate::state::State {
+            bundles: vec!["core".into()],
+            ..Default::default()
+        };
+        st.save(&paths, &facts).unwrap();
+        let runner = std::sync::Arc::new(crate::runner::fake::FakeRunner::default());
+        let sess = crate::app::Session::fake(test_catalog(), facts, paths, runner.clone());
+
+        let sel_file = dir.path().join("empty.toml");
+        std::fs::write(&sel_file, "bundles = []\nitems = []\n").unwrap();
+        let opts = crate::cli::RunOpts {
+            yes: true,
+            dry_run: false,
+            quiet: true,
+            json: false,
+        };
+        assert_eq!(
+            super::install_from(&sess, &sel_file, false, &opts)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(runner.ran().is_empty());
+    }
+
+    #[tokio::test]
+    async fn install_from_json_requires_confirmation_without_yes() {
+        let dir = tempfile::tempdir().unwrap();
+        let facts = crate::facts::Facts::sample(dir.path()).without_sudo();
+        let paths = scratch_paths(dir.path());
+        let runner = std::sync::Arc::new(crate::runner::fake::FakeRunner::default());
+        let sess = crate::app::Session::fake(test_catalog(), facts, paths, runner.clone());
+
+        let sel_file = dir.path().join("sel.toml");
+        std::fs::write(&sel_file, "items = [\"beta\", \"lunarvim\"]\n").unwrap();
+        let opts = crate::cli::RunOpts {
+            yes: false,
+            dry_run: false,
+            quiet: true,
+            json: true,
+        };
+        let err = super::install_from(&sess, &sel_file, false, &opts)
+            .await
+            .unwrap_err();
+        assert_eq!(crate::json::code_of(&err), "confirmation_required");
+        assert!(runner.ran().is_empty());
+    }
+
+    #[test]
+    fn cli_parses_export_and_install_from() {
+        use clap::Parser;
+        let c = crate::cli::Cli::try_parse_from(["envira", "export"]).unwrap();
+        assert!(!c.command.as_ref().unwrap().json());
+        let c = crate::cli::Cli::try_parse_from(["envira", "export", "--json"]).unwrap();
+        assert!(c.command.as_ref().unwrap().json());
+        let c = crate::cli::Cli::try_parse_from(["envira", "export", "out.toml"]).unwrap();
+        assert!(matches!(
+            c.command,
+            Some(crate::cli::Command::Export {
+                file: Some(_),
+                json: false
+            })
+        ));
+        let c = crate::cli::Cli::try_parse_from([
+            "envira",
+            "install",
+            "--from",
+            "sel.toml",
+            "-y",
+            "--dry-run",
+            "--json",
+            "--scope",
+            "user",
+        ])
+        .unwrap();
+        assert!(c.command.as_ref().unwrap().json());
+        assert!(
+            crate::cli::Cli::try_parse_from(["envira", "install", "--from", "sel.toml", "bat"])
+                .is_err()
+        );
+        assert!(
+            crate::cli::Cli::try_parse_from(["envira", "install", "bat", "--from", "sel.toml"])
+                .is_err()
         );
     }
 }

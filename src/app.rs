@@ -87,6 +87,34 @@ impl Session {
         })
     }
 
+    #[cfg(test)]
+    pub fn fake(catalog: Catalog, facts: Facts, paths: Paths, runner: Arc<dyn Runner>) -> Session {
+        let user_facts = Arc::new(facts.without_sudo());
+        let budget = Arc::new(Budget::for_scans(paths.state_dir.join("probes.toml")));
+        Session {
+            global: Global {
+                catalog: vec![],
+                no_overlay: true,
+                no_remote: true,
+                scope: None,
+                step_timeout: None,
+                retries: None,
+                jobs: Some(1),
+            },
+            loaded: Loaded {
+                catalog: catalog.clone(),
+                ..Default::default()
+            },
+            catalog: Arc::new(catalog),
+            facts: Arc::new(facts),
+            paths,
+            runner,
+            budget,
+            user_facts,
+            user_mode: AtomicBool::new(false),
+        }
+    }
+
     /// Makes the next plans in user mode (see `Facts::without_sudo`).
     pub fn use_user_mode(&self) {
         self.user_mode.store(true, Ordering::Relaxed);

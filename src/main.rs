@@ -67,6 +67,7 @@ fn reads_only(c: &Option<Command>) -> bool {
                 | Command::Log { .. }
                 | Command::Explain { .. }
                 | Command::Doctor { .. }
+                | Command::Export { .. }
                 | Command::Catalog { .. }
         )
     )
@@ -153,9 +154,15 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
                 dry_run,
                 json,
             }) => commands::adopt(&sess, &items, dry_run, json).await,
-            Some(Command::Install { items, force, run }) => {
-                commands::install(&sess, &items, force, &run).await
-            }
+            Some(Command::Install {
+                from: Some(path),
+                force,
+                run,
+                ..
+            }) => commands::install_from(&sess, &path, force, &run).await,
+            Some(Command::Install {
+                items, force, run, ..
+            }) => commands::install(&sess, &items, force, &run).await,
             Some(Command::Retry { run }) => commands::retry(&sess, &run).await,
             Some(Command::Config {
                 cmd: ConfigCmd::Apply { items, run },
@@ -184,6 +191,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
                 item, run, json, ..
             }) => commands::log(&sess, item.as_deref(), run.as_deref(), json),
             Some(Command::Doctor { json }) => commands::doctor(&sess, json).await,
+            Some(Command::Export { file, json }) => commands::export(&sess, file.as_deref(), json),
             Some(Command::Explain { item, json }) => commands::explain(&sess, &item, json).await,
             Some(
                 Command::Fs { .. }
