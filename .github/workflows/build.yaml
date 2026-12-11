@@ -20,8 +20,8 @@ jobs:
           - { arch: aarch64, runner: ubuntu-24.04-arm }
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
         with:
           path: |
             .cache/cargo-registry
@@ -57,7 +57,7 @@ jobs:
             ./envira-x86_64-linux --no-remote --no-overlay catalog show; } > catalog.toml
           ./envira-x86_64-linux --no-overlay --catalog catalog.toml catalog check
           ls -l
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.arch }}
           path: dist/
@@ -71,7 +71,7 @@ jobs:
     env:
       MACOSX_DEPLOYMENT_TARGET: '11.0'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: |
@@ -98,7 +98,7 @@ jobs:
           export HOME ENVIRA_BASE_URL=http://127.0.0.1:8000
           bash envira.sh
           "$HOME/.local/bin/envira" --version
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-aarch64-macos
           path: dist/

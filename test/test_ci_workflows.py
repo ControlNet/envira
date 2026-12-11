@@ -47,3 +47,33 @@ class TestCiWorkflows(unittest.TestCase):
         self.assertIn("run: cargo test --locked", workflow_text)
         self.assertIn("run: cargo build --release --locked", workflow_text)
 
+    def test_workflows_pin_mutable_actions_and_use_node24_official_actions(self):
+        workflows = sorted((REPO_ROOT / ".github" / "workflows").glob("*.yaml"))
+        combined = "\n".join(w.read_text() for w in workflows)
+
+        for deprecated in (
+            "actions/checkout@v4",
+            "actions/cache@v4",
+            "actions/upload-artifact@v4",
+            "actions/download-artifact@v4",
+            "actions/setup-python@v5",
+            "cargo-bins/cargo-binstall@main",
+            "pypa/gh-action-pypi-publish@release/v1",
+        ):
+            self.assertNotIn(deprecated, combined)
+
+        self.assertIn("actions/checkout@v7", combined)
+        self.assertIn("actions/cache@v6", combined)
+        self.assertIn("actions/upload-artifact@v7", combined)
+        self.assertIn("actions/download-artifact@v8", combined)
+        self.assertIn("actions/setup-python@v7", combined)
+        self.assertIn(
+            "cargo-bins/cargo-binstall@4d49f1d1ac88532b821c23d8f99c7ead3753d536 # v1.29.0",
+            combined,
+        )
+        self.assertIn(
+            "pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3",
+            combined,
+        )
+
+
