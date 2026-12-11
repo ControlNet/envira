@@ -252,8 +252,10 @@ pub struct RunView {
     pub sel: usize,
     /// Cursor follows the running unit and the log sticks to the bottom.
     pub follow: bool,
-    /// Lines scrolled up from the bottom of the log.
+    /// Lines scrolled up from the bottom of the log, and how far up it can go (set by the
+    /// last draw).
     pub scroll: usize,
+    pub scroll_max: Cell<usize>,
     pub started: Instant,
     pub finished: Option<(RunRecord, Duration)>,
     pub shell_env: Option<Result<Vec<String>, String>>,
@@ -282,6 +284,7 @@ impl RunView {
             sel: 0,
             follow: true,
             scroll: 0,
+            scroll_max: Cell::new(0),
             started: Instant::now(),
             finished: None,
             shell_env: None,
@@ -289,6 +292,15 @@ impl RunView {
             stopping: false,
             zoom: false,
         }
+    }
+
+    pub fn scroll_log(&mut self, up: bool, by: usize) {
+        let max = self.scroll_max.get();
+        self.scroll = if up {
+            (self.scroll + by).min(max)
+        } else {
+            self.scroll.min(max).saturating_sub(by)
+        };
     }
 
     pub fn count(&self, f: impl Fn(&UnitState) -> bool) -> usize {
@@ -355,6 +367,7 @@ pub struct App {
     pub bundle_cursor: usize,
     pub detail: DetailTab,
     pub detail_scroll: usize,
+    pub detail_max: Cell<usize>,
     pub plan: Option<(Plan, String)>,
     /// What `plan` was made from.
     plan_req: Option<PlanReq>,
@@ -431,6 +444,7 @@ impl App {
             bundle_cursor: 0,
             detail: DetailTab::Info,
             detail_scroll: 0,
+            detail_max: Cell::new(0),
             plan: None,
             plan_req: None,
             user_mode: false,
@@ -957,24 +971,23 @@ impl App {
             Panel::Steps => self.steps_view.scroll(up),
             Panel::PlanCommands => self.scroll_plan_commands(up, 3),
             Panel::LeftOut => self.scroll_left_out(up, 3),
-            Panel::Detail => {
-                self.detail_scroll = if up {
-                    self.detail_scroll.saturating_sub(3)
-                } else {
-                    self.detail_scroll + 3
-                }
-            }
+            Panel::Detail => self.scroll_detail(up, 3),
             // Like PgUp / PgDn: lines up from the bottom of the log.
             Panel::Log => {
                 if let Some(run) = &mut self.run {
-                    run.scroll = if up {
-                        run.scroll + 3
-                    } else {
-                        run.scroll.saturating_sub(3)
-                    };
+                    run.scroll_log(up, 3);
                 }
             }
         }
+    }
+
+    fn scroll_detail(&mut self, up: bool, by: usize) {
+        let max = self.detail_max.get();
+        self.detail_scroll = if up {
+            self.detail_scroll.min(max).saturating_sub(by)
+        } else {
+            (self.detail_scroll + by).min(max)
+        };
     }
 
     fn scroll_plan_commands(&mut self, up: bool, by: usize) {
@@ -1049,8 +1062,8 @@ impl App {
                 self.detail = tabs[(i + step) % tabs.len()];
                 self.detail_scroll = 0;
             }
-            KeyCode::Char('J') => self.detail_scroll += 1,
-            KeyCode::Char('K') => self.detail_scroll = self.detail_scroll.saturating_sub(1),
+            KeyCode::Char('J') => self.scroll_detail(false, 1),
+            KeyCode::Char('K') => self.scroll_detail(true, 1),
             KeyCode::Char('/') => {
                 self.focus = Focus::Items;
                 self.searching = true;
@@ -1507,8 +1520,8 @@ impl App {
                 run.sel = (run.sel + 1).min(n.saturating_sub(1));
                 run.scroll = 0;
             }
-            KeyCode::PageUp => run.scroll += 10,
-            KeyCode::PageDown => run.scroll = run.scroll.saturating_sub(10),
+            KeyCode::PageUp => run.scroll_log(true, 10),
+            KeyCode::PageDown => run.scroll_log(false, 10),
             KeyCode::Char('f') => {
                 run.follow = !run.follow;
                 run.scroll = 0;

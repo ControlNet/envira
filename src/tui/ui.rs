@@ -1111,18 +1111,18 @@ fn detail(f: &mut Frame, area: Rect, app: &App, t: &Theme) {
     let inner = block.inner(area);
     f.render_widget(block, area);
     app.hit(inner, Hit::Panel(Panel::Detail));
-    let Some(it) = app.current() else { return };
+    let Some(it) = app.current() else {
+        app.detail_max.set(0);
+        return;
+    };
     let lines = match app.detail {
         DetailTab::Info => info_lines(app, it, t),
         DetailTab::Commands => command_lines(app, it, t),
         DetailTab::Log => log_lines(app, it, t, inner.height as usize),
     };
-    f.render_widget(
-        Paragraph::new(lines)
-            .scroll((app.detail_scroll as u16, 0))
-            .wrap(Wrap { trim: false }),
-        inner,
-    );
+    let p = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let (top, _) = scrolled(&p, inner, app.detail_scroll, &app.detail_max);
+    f.render_widget(p.scroll((top as u16, 0)), inner);
 }
 
 fn info_lines<'a>(app: &'a App, it: &'a ItemStatus, t: &Theme) -> Vec<Line<'a>> {
@@ -2031,7 +2031,9 @@ fn run_view(f: &mut Frame, area: Rect, app: &App, t: &Theme) {
     app.hit(inner, Hit::Panel(Panel::Log));
     let log = run.logs.get(run.sel).map(Vec::as_slice).unwrap_or(&[]);
     let height = inner.height as usize;
-    let end = log.len().saturating_sub(run.scroll.min(log.len()));
+    let max = log.len().saturating_sub(height);
+    run.scroll_max.set(max);
+    let end = log.len().saturating_sub(run.scroll.min(max));
     let start = end.saturating_sub(height);
     // Long lines end in "…" (z widens the log; the full text is in the log file).
     let lines: Vec<Line> = log[start..end]
@@ -3116,5 +3118,88 @@ mod tests {
         assert_eq!(bar_key("Cancel running", "c"), None);
         assert_eq!(bar_key("Select", "space"), Some(key(KeyCode::Char(' '))));
         assert_eq!(bar_key("Panels", "← →"), None);
+    }
+
+    #[test]
+    fn run_log_scroll_stops_at_the_top_and_never_blanks() {
+        let mut a = app();
+        let plan = a.make_plan(&["herdr".into()]);
+        a.start_run(plan, "r1".into(), None);
+        for i in 0..5 {
+            a.on_exec(crate::exec::Event::Line(0, format!("short-{i:02}")));
+        }
+        let s = render(&a, 140, 40);
+        assert!(s.contains("short-00") && s.contains("short-04"), "{s}");
+        // Short log in a tall terminal: PgUp and the wheel leave all lines visible.
+        let log_area = area_of(&a, &Hit::Panel(Panel::Log));
+        for _ in 0..5 {
+            a.on_key(key(KeyCode::PageUp));
+            mouse(&mut a, MouseEventKind::ScrollUp, log_area);
+        }
+        let s = render(&a, 140, 40);
+        assert!(s.contains("short-00") && s.contains("short-04"), "{s}");
+        assert_eq!(a.run.as_ref().unwrap().scroll, 0);
+
+        // Long log: scrolling up past the top stops with line 0 at the top, and one PgDn moves.
+        let plan = a.make_plan(&["herdr".into()]);
+        a.start_run(plan, "r2".into(), None);
+        for i in 0..50 {
+            a.on_exec(crate::exec::Event::Line(0, format!("line-{i:02}")));
+        }
+        let s = render(&a, 140, 20);
+        let h = area_of(&a, &Hit::Panel(Panel::Log)).height as usize;
+        assert!(h < 50, "panel height {h} should be smaller than log");
+        assert!(s.contains("line-49") && !s.contains("line-00"), "{s}");
+        for _ in 0..20 {
+            a.on_key(key(KeyCode::PageUp));
+        }
+        let s = render(&a, 140, 20);
+        assert!(s.contains("line-00"), "{s}");
+        assert!(
+            s.contains(&format!("line-{:02}", h - 1)),
+            "panel should stay full (height {h})\n{s}"
+        );
+        // One PgDn immediately scrolls back down from the top.
+        a.on_key(key(KeyCode::PageDown));
+        let s = render(&a, 140, 20);
+        assert!(!s.contains("line-00") && s.contains("line-10"), "{s}");
+    }
+
+    #[test]
+    fn detail_scroll_stops_at_the_bottom() {
+        let mut a = app();
+        // Short content in a tall panel: J and wheel must not scroll it out of view.
+        let desc = a.catalog.desc(&a.current().unwrap().id).to_string();
+        assert!(!desc.is_empty());
+        let s = render(&a, 140, 40);
+        assert!(s.contains(&desc), "{s}");
+        let detail_area = area_of(&a, &Hit::Panel(Panel::Detail));
+        for _ in 0..10 {
+            a.on_key(key(KeyCode::Char('J')));
+            mouse(&mut a, MouseEventKind::ScrollDown, detail_area);
+        }
+        let s = render(&a, 140, 40);
+        assert!(s.contains(&desc), "detail panel scrolled blank\n{s}");
+        assert_eq!(a.detail_scroll, 0);
+
+        // Overflowing content (Commands tab on a short terminal): stops at the bottom, and one K
+        // scrolls back up immediately.
+        a.search = "zsh-theme".into();
+        a.cursor = 0;
+        a.detail = DetailTab::Commands;
+        render(&a, 80, 20);
+        for _ in 0..50 {
+            a.on_key(key(KeyCode::Char('J')));
+        }
+        let s = render(&a, 80, 20);
+        assert!(
+            s.contains("verify") || s.contains("$ "),
+            "detail panel scrolled past its end\n{s}"
+        );
+        let at_bottom = a.detail_scroll;
+        assert!(at_bottom > 0, "expected overflowing commands in 80x20\n{s}");
+        assert_eq!(at_bottom, a.detail_max.get());
+        a.on_key(key(KeyCode::Char('K')));
+        assert_eq!(a.detail_scroll, at_bottom - 1);
     }
 }
