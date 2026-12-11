@@ -351,7 +351,7 @@ pub struct ConfigStep {
     pub key: String,
 }
 
-fn resolve_scope(spec: Option<ScopeSpec>, prefer_system: bool) -> Scope {
+pub fn resolve_scope(spec: Option<ScopeSpec>, prefer_system: bool) -> Scope {
     match spec {
         Some(ScopeSpec::System) => Scope::System,
         Some(ScopeSpec::Any) if prefer_system => Scope::System,

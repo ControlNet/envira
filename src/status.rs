@@ -11,7 +11,8 @@ use crate::catalog::Catalog;
 use crate::facts::Facts;
 use crate::latest::Latest;
 use crate::plan::{
-    Kind, Planner, Route, UpdateTarget, bin_dir, config_steps, detect_cmd, path_route, route_for,
+    Kind, Planner, Route, UpdateTarget, bin_dir, config_steps, detect_cmd, path_route,
+    resolve_scope, route_for,
 };
 use crate::runner::Runner;
 use crate::state::{LastResult, Scope, State, ToolRecord};
@@ -387,20 +388,17 @@ pub async fn check_passes(runner: &dyn Runner, check: &str, timeout: Duration, r
         || (root && runner.capture_as(check, timeout, true).await.ok())
 }
 
-/// True when every check of a config passes. `root`: root is at hand without asking (see
-/// [`check_passes`]).
+/// True when every check of a config passes. `prefer_system` resolves `scope = "any"` configs as
+/// the planner does; `root`: root is at hand without asking (see [`check_passes`]).
 pub async fn probe_config(
     cat: &Catalog,
     facts: &Facts,
     id: &str,
     runner: &dyn Runner,
+    prefer_system: bool,
     root: bool,
 ) -> bool {
-    let scope = if cat.configs[id].scope == Some(crate::catalog::ScopeSpec::System) {
-        Scope::System
-    } else {
-        Scope::User
-    };
+    let scope = resolve_scope(cat.configs[id].scope, prefer_system);
     let root = root && scope == Scope::System;
     let Ok(steps) = config_steps(cat, facts, id, scope) else {
         return false;
@@ -435,8 +433,15 @@ pub async fn snapshot(
             } else {
                 ToolProbe {
                     // `sudo -n` that would fail is not tried: each attempt lands in the auth log.
-                    present: probe_config(cat, facts, &id, runner, facts.root_without_asking())
-                        .await,
+                    present: probe_config(
+                        cat,
+                        facts,
+                        &id,
+                        runner,
+                        prefer_system,
+                        facts.root_without_asking(),
+                    )
+                    .await,
                     ..Default::default()
                 }
             };
@@ -1017,19 +1022,66 @@ mod tests {
         f.privilege = Privilege::Sudo {
             passwordless: false,
         };
-        assert!(!probe_config(&c, &f, "inotify-watches", &r, f.root_without_asking()).await);
+        assert!(!probe_config(&c, &f, "inotify-watches", &r, true, f.root_without_asking()).await);
         // Not tried: `sudo -n` would fail and land in the auth log.
         assert!(r.root_captures.lock().unwrap().is_empty());
         for p in [Privilege::Root, Privilege::Sudo { passwordless: true }] {
             f.privilege = p;
-            assert!(probe_config(&c, &f, "inotify-watches", &r, f.root_without_asking()).await);
+            assert!(
+                probe_config(&c, &f, "inotify-watches", &r, true, f.root_without_asking()).await
+            );
         }
         assert_eq!(r.root_captures.lock().unwrap().len(), 2);
         // A user config never asks for root.
         r.root_captures.lock().unwrap().clear();
         r.root_only.lock().unwrap().push("codex".into());
-        assert!(!probe_config(&c, &f, "codex-sandbox-network", &r, true).await);
+        assert!(!probe_config(&c, &f, "codex-sandbox-network", &r, true, true).await);
         assert!(r.root_captures.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn any_scope_config_is_probed_in_the_planned_scope() {
+        let mut c = cat();
+        c.configs.insert(
+            "any-cfg".into(),
+            crate::catalog::Config {
+                scope: Some(crate::catalog::ScopeSpec::Any),
+                check: Some("test -f {bin_dir}/any-cfg.flag".into()),
+                apply: Some("{sudo} touch {bin_dir}/any-cfg.flag".into()),
+                ..Default::default()
+            },
+        );
+        let mut f = Facts::sample(Path::new("/home/user"));
+        f.privilege = Privilege::Root;
+
+        // Present only in the system dir: system snapshot sees it applied, user snapshot does not.
+        let r = FakeRunner::default();
+        r.rule("test -f /usr/local/bin/any-cfg.flag", 0, "");
+        let sys = snapshot(&c, &f, None, &r, true).await;
+        let user = snapshot(&c, &f, None, &r, false).await;
+        let sys_item = sys.get("any-cfg").unwrap();
+        let user_item = user.get("any-cfg").unwrap();
+        assert_eq!(
+            (sys_item.present, sys_item.scope),
+            (true, Some(Scope::System))
+        );
+        assert_eq!(sys_item.label, Label::Applied);
+        assert_eq!(
+            (user_item.present, user_item.scope),
+            (false, Some(Scope::User))
+        );
+        assert_eq!(user_item.label, Label::Available);
+
+        // Private system file: checked as root when resolved to system, never when resolved to user.
+        let r = FakeRunner::default();
+        r.root_only
+            .lock()
+            .unwrap()
+            .push("test -f /usr/local/bin/any-cfg.flag".into());
+        assert!(!probe_config(&c, &f, "any-cfg", &r, false, f.root_without_asking()).await);
+        assert!(r.root_captures.lock().unwrap().is_empty());
+        assert!(probe_config(&c, &f, "any-cfg", &r, true, f.root_without_asking()).await);
+        assert_eq!(r.root_captures.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

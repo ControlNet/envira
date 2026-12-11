@@ -885,6 +885,7 @@ where
                 &ctx.facts,
                 &unit.id,
                 ctx.runner.as_ref(),
+                unit.scope == Scope::System,
                 ctx.facts.privilege.can_elevate(),
             );
             let Some(applied) = unless_cancelled(probe, ctl, base_seq).await else {
