@@ -19,3 +19,17 @@ class TestCiWorkflows(unittest.TestCase):
                 dockerfile = REPO_ROOT / ".github" / "integration-test" / f"Dockerfile-ubuntu{version}-{mode}"
                 self.assertTrue(dockerfile.exists(), f"missing {dockerfile}")
                 self.assertIn(f"FROM ubuntu:{version}", dockerfile.read_text())
+
+    def test_rust_workflow_checks_advisories_locks_cargo_and_runs_weekly(self):
+        workflow_text = (REPO_ROOT / ".github" / "workflows" / "rust.yaml").read_text()
+
+        self.assertIn("'deny.toml'", workflow_text)
+        self.assertIn("schedule:", workflow_text)
+        self.assertIn("cron:", workflow_text)
+        self.assertIn("cargo deny --locked check advisories", workflow_text)
+        self.assertNotIn("run: cargo clippy --all-targets", workflow_text)
+        self.assertNotIn("run: cargo test\n", workflow_text)
+        self.assertIn("run: cargo clippy --locked --all-targets -- -D warnings", workflow_text)
+        self.assertIn("run: cargo test --locked", workflow_text)
+        self.assertIn("run: cargo build --release --locked", workflow_text)
+
