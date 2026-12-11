@@ -531,32 +531,55 @@ fn replace_binary(facts: &Facts, exe: &Path, version: &str) -> Result<()> {
                     dir.display()
                 );
             }
-            // Check the download as the user, then let sudo put it next to the old one and
-            // rename it over: until that rename, the old binary is untouched.
+            // Write the verified bytes to a temp file without executing there (/tmp may be
+            // noexec), let sudo stage it next to the old binary where execution must work,
+            // check `--version` as the user there, and only then rename it over.
             let tmp = tempfile::tempdir()?;
-            let staged = tmp.path().join("envira");
-            install_binary(tmp.path(), &staged, &bin, version, None)?;
             println!("{} is not writable: using sudo", dir.display());
-            sudo_replace(&staged, exe, owner.unwrap_or((0, 0)))
+            sudo_replace(tmp.path(), exe, &bin, version, owner.unwrap_or((0, 0)))
         }
         Err(e) => Err(e),
     }
 }
 
-/// `sudo install` of `staged` as a new file in `exe`'s directory (owned by `owner`, mode 755),
-/// then `sudo mv` over `exe`: a rename in one directory, so `exe` is either the old binary or
-/// the new one. The directory is not writable by the user, so the fixed temp name cannot be
-/// planted by them.
-fn sudo_replace(staged: &Path, exe: &Path, (uid, gid): (u32, u32)) -> Result<()> {
-    let dir = exe.parent().context("the envira binary has no directory")?;
-    let new = dir.join(format!(".envira.new.{}", std::process::id()));
-    let sudo = |args: &[&std::ffi::OsStr]| {
+/// Stages `bin` into `stage_dir` without executing it, runs `sudo install` to place it as a new
+/// file in `exe`'s directory (owned by `owner`, mode 755), verifies `--version` there as the
+/// current user, and only then runs `sudo mv` over `exe`: a rename in one directory, so `exe` is
+/// either the old binary or the new one. The directory is not writable by the user, so the fixed
+/// temp name cannot be planted by them.
+fn sudo_replace(
+    stage_dir: &Path,
+    exe: &Path,
+    bin: &[u8],
+    version: &str,
+    owner: (u32, u32),
+) -> Result<()> {
+    sudo_replace_with(stage_dir, exe, bin, version, owner, |args| {
         Command::new("sudo")
             .arg("--")
             .args(args)
             .status()
             .context("cannot run sudo")
-    };
+    })
+}
+
+fn sudo_replace_with(
+    stage_dir: &Path,
+    exe: &Path,
+    bin: &[u8],
+    version: &str,
+    (uid, gid): (u32, u32),
+    mut sudo: impl FnMut(&[&std::ffi::OsStr]) -> Result<std::process::ExitStatus>,
+) -> Result<()> {
+    let dir = exe.parent().context("the envira binary has no directory")?;
+    let mut staged = tempfile::Builder::new()
+        .prefix(".envira.stage.")
+        .tempfile_in(stage_dir)?;
+    staged.write_all(bin)?;
+    staged.as_file().sync_all()?;
+    // Closed before `sudo install` reads it; removed on drop.
+    let staged = staged.into_temp_path();
+    let new = dir.join(format!(".envira.new.{}", std::process::id()));
     let (uid, gid) = (uid.to_string(), gid.to_string());
     let st = sudo(&[
         "install".as_ref(),
@@ -572,6 +595,10 @@ fn sudo_replace(staged: &Path, exe: &Path, (uid, gid): (u32, u32)) -> Result<()>
     if !st.success() {
         let _ = sudo(&["rm".as_ref(), "-f".as_ref(), new.as_os_str()]);
         bail!("sudo install failed ({st}); nothing was changed");
+    }
+    if let Err(e) = check_version(&new, version) {
+        let _ = sudo(&["rm".as_ref(), "-f".as_ref(), new.as_os_str()]);
+        return Err(e);
     }
     let st = sudo(&[
         "mv".as_ref(),
@@ -619,8 +646,13 @@ pub fn install_binary(
     write(&mut f).map_err(anyhow::Error::new)?;
     // Closed before it runs (an open writer makes exec fail with ETXTBSY); removed on drop.
     let new = f.into_temp_path();
-    match version_of(&new) {
-        Ok(v) if v == version => {}
+    check_version(&new, version)?;
+    new.persist(exe).map_err(|e| anyhow::Error::new(e.error))
+}
+
+fn check_version(path: &Path, version: &str) -> Result<()> {
+    match version_of(path) {
+        Ok(v) if v == version => Ok(()),
         got => bail!(
             "the downloaded envira does not run here or is not {version} ({}); nothing was changed",
             match got {
@@ -629,7 +661,6 @@ pub fn install_binary(
             }
         ),
     }
-    new.persist(exe).map_err(|e| anyhow::Error::new(e.error))
 }
 
 /// The version `<exe> --version` reports (`envira X`), if it exits successfully within 10 s.
@@ -952,5 +983,98 @@ mod tests {
         assert!(err(0).fresh(now));
         assert!(!err(1).fresh(now));
         assert!(!Cache::default().fresh(now));
+    }
+
+    fn fake_sudo<'a>(
+        calls: &'a mut Vec<String>,
+    ) -> impl FnMut(&[&std::ffi::OsStr]) -> Result<std::process::ExitStatus> + 'a {
+        use std::os::unix::process::ExitStatusExt;
+        move |args| {
+            let cmd = args[0].to_string_lossy().into_owned();
+            calls.push(cmd.clone());
+            match cmd.as_str() {
+                "install" => {
+                    let src = Path::new(args[7]);
+                    let dst = Path::new(args[8]);
+                    let mode = std::fs::metadata(src).unwrap().permissions().mode();
+                    assert_eq!(
+                        mode & 0o111,
+                        0,
+                        "staged file in tmpdir must not be executable"
+                    );
+                    std::fs::copy(src, dst).unwrap();
+                    std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o755)).unwrap();
+                }
+                "mv" => {
+                    std::fs::rename(Path::new(args[2]), Path::new(args[3])).unwrap();
+                }
+                "rm" => {
+                    let _ = std::fs::remove_file(Path::new(args[2]));
+                }
+                other => panic!("unexpected sudo command: {other}"),
+            }
+            Ok(std::process::ExitStatus::from_raw(0))
+        }
+    }
+
+    #[test]
+    fn sudo_replace_verifies_the_binary_in_the_target_dir_not_stage_dir() {
+        let stage = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let exe = target.path().join("envira");
+        std::fs::write(&exe, fake("0.1.0")).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let payload = format!(
+            "#!/bin/sh\ncase \"$0\" in\n  \"{}\"/*) exit 126 ;;\n  \"{}\"/.envira.new.*) echo envira 0.2.0 ;;\n  *) exit 1 ;;\nesac\n",
+            stage.path().display(),
+            target.path().display()
+        )
+        .into_bytes();
+
+        let mut calls = Vec::new();
+        sudo_replace_with(
+            stage.path(),
+            &exe,
+            &payload,
+            "0.2.0",
+            (0, 0),
+            fake_sudo(&mut calls),
+        )
+        .unwrap();
+        assert_eq!(calls, ["install", "mv"]);
+        assert_eq!(std::fs::read(&exe).unwrap(), payload);
+        assert!(leftovers(target.path()).is_empty());
+        assert_eq!(std::fs::read_dir(stage.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn sudo_replace_keeps_the_old_binary_and_cleans_up_when_check_fails() {
+        let stage = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let exe = target.path().join("envira");
+        std::fs::write(&exe, fake("0.1.0")).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        for bad in [
+            fake("0.0.9"),
+            b"#!/bin/sh\necho envira 0.2.0\nexit 42\n".to_vec(),
+        ] {
+            let mut calls = Vec::new();
+            let e = sudo_replace_with(
+                stage.path(),
+                &exe,
+                &bad,
+                "0.2.0",
+                (0, 0),
+                fake_sudo(&mut calls),
+            )
+            .unwrap_err();
+            assert!(format!("{e:#}").contains("nothing was changed"), "{e:#}");
+            assert_eq!(calls, ["install", "rm"]);
+            assert_eq!(std::fs::read(&exe).unwrap(), fake("0.1.0"));
+            assert!(leftovers(target.path()).is_empty());
+            assert_eq!(std::fs::read_dir(stage.path()).unwrap().count(), 0);
+        }
     }
 }
