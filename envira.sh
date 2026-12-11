@@ -5,7 +5,7 @@
 #   curl -fsSL https://boot.controlnet.space/envira | bash -s -- install full -y
 # Linux (x86_64, aarch64): a static musl binary, no dependencies. macOS: Apple Silicon. Its
 # SHA-256 is checked against the release's checksum file before it is installed.
-#   ENVIRA_VERSION=v0.2.0    a release tag instead of the latest release
+#   ENVIRA_VERSION=v0.1.6    a release tag instead of the latest release
 #   ENVIRA_BASE_URL=URL      where envira-<arch>-<os> and its .sha256 are (a mirror, CI)
 #   ENVIRA_INSTALL_DIR=DIR   instead of ~/.local/bin
 #   ENVIRA_NO_LAUNCH=1       only install; do not open envira afterwards
