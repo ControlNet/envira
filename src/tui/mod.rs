@@ -412,14 +412,12 @@ async fn event_loop(term: &mut DefaultTerminal, mut sess: Session, theme: Theme)
                         app.warn(msg);
                     }
                 }
-                Cmd::SaveBundles { bundles, seen } => {
-                    match State::update(&sess.paths, &sess.facts, |st| {
-                        st.bundles = bundles;
-                        st.seen.extend(seen);
-                    }) {
-                        Ok(st) => app.state = Some(st),
-                        Err(e) => app.notify(format!("could not save state: {e:#}")),
-                    }
+                Cmd::SaveBundle {
+                    bundle,
+                    follow,
+                    seen,
+                } => {
+                    save_bundle(&sess.paths, &sess.facts, &mut app, bundle, follow, seen);
                 }
                 Cmd::Adopt(records) => {
                     // Not while a run goes on: it saves the tools it read when it started.
@@ -607,4 +605,124 @@ fn start_run(
     });
     app.start_run(plan, run_id, Some(ctl_tx));
     erx
+}
+
+fn save_bundle(
+    paths: &state::Paths,
+    facts: &crate::facts::Facts,
+    app: &mut App,
+    bundle: String,
+    follow: bool,
+    seen: std::collections::BTreeSet<String>,
+) {
+    match State::update(paths, facts, |st| {
+        if follow {
+            if !st.bundles.contains(&bundle) {
+                st.bundles.push(bundle);
+            }
+        } else {
+            st.bundles.retain(|b| b != &bundle);
+        }
+        st.seen.extend(seen);
+    }) {
+        Ok(st) => app.state = Some(st),
+        Err(e) => app.notify(format!("could not save state: {e:#}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn key(c: KeyCode) -> KeyEvent {
+        KeyEvent::new(c, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn bundle_follow_and_unfollow_keep_bundles_added_by_another_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = app::tests::app();
+        a.paths = state::Paths {
+            state_dir: dir.path().join("state"),
+            config_dir: dir.path().join("config"),
+            cache_dir: dir.path().join("cache"),
+        };
+        // Initial state on disk matches the TUI's in-memory state: ["terminal"].
+        let (paths, facts) = (a.paths.clone(), a.facts.clone());
+        a.state.as_ref().unwrap().save(&paths, &facts).unwrap();
+
+        // Another envira process follows "base" meanwhile (like `envira install base -y`).
+        State::update(&paths, &facts, |st| {
+            st.bundles.push("base".into());
+        })
+        .unwrap();
+
+        // TUI follows "ai-agents": "base" from disk must stay on disk and in the TUI.
+        a.focus = app::Focus::Bundles;
+        a.bundle_cursor = a
+            .bundle_ids()
+            .iter()
+            .position(|b| b == "ai-agents")
+            .unwrap();
+        let cmds = a.on_key(key(KeyCode::Char(' ')));
+        for cmd in cmds {
+            if let Cmd::SaveBundle {
+                bundle,
+                follow,
+                seen,
+            } = cmd
+            {
+                save_bundle(&paths, &facts, &mut a, bundle, follow, seen);
+            }
+        }
+        let disk = State::load(&paths).unwrap().unwrap();
+        assert_eq!(disk.bundles, vec!["terminal", "base", "ai-agents"]);
+        assert!(a.subscribed("terminal"));
+        assert!(a.subscribed("base"));
+        assert!(a.subscribed("ai-agents"));
+
+        // Another process follows "shell" before the TUI unfollows "terminal".
+        State::update(&paths, &facts, |st| {
+            st.bundles.push("shell".into());
+        })
+        .unwrap();
+        a.bundle_cursor = a.bundle_ids().iter().position(|b| b == "terminal").unwrap();
+        let cmds = a.on_key(key(KeyCode::Char(' ')));
+        for cmd in cmds {
+            if let Cmd::SaveBundle {
+                bundle,
+                follow,
+                seen,
+            } = cmd
+            {
+                save_bundle(&paths, &facts, &mut a, bundle, follow, seen);
+            }
+        }
+        let disk = State::load(&paths).unwrap().unwrap();
+        assert_eq!(disk.bundles, vec!["base", "ai-agents", "shell"]);
+        assert!(!a.subscribed("terminal"));
+        assert!(a.subscribed("base"));
+        assert!(a.subscribed("ai-agents"));
+        assert!(a.subscribed("shell"));
+
+        // Another process already followed "editors" before the TUI follows it: no duplicate.
+        State::update(&paths, &facts, |st| {
+            st.bundles.push("editors".into());
+        })
+        .unwrap();
+        a.bundle_cursor = a.bundle_ids().iter().position(|b| b == "editors").unwrap();
+        for cmd in a.on_key(key(KeyCode::Char(' '))) {
+            if let Cmd::SaveBundle {
+                bundle,
+                follow,
+                seen,
+            } = cmd
+            {
+                save_bundle(&paths, &facts, &mut a, bundle, follow, seen);
+            }
+        }
+        let disk = State::load(&paths).unwrap().unwrap();
+        assert_eq!(disk.bundles, vec!["base", "ai-agents", "shell", "editors"]);
+    }
 }

@@ -2903,8 +2903,15 @@ mod tests {
         let cmds = click(&mut a, Hit::BundleMark(i));
         assert!(a.subscribed(&b));
         assert!(matches!(
-            cmds[..],
-            [Cmd::SaveBundles { .. }, Cmd::Refresh(_)]
+            &cmds[..],
+            [
+                Cmd::SaveBundle {
+                    bundle,
+                    follow: true,
+                    ..
+                },
+                Cmd::Refresh(_)
+            ] if bundle == &b
         ));
     }
 

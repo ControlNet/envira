@@ -202,10 +202,11 @@ pub enum Cmd {
     Refresh(Fetch),
     /// Re-read catalog layers, then refresh.
     Reload,
-    /// Keep these bundles on this machine: saved as a change to the state on disk, not as the
-    /// whole state this screen read (a run may have finished since).
-    SaveBundles {
-        bundles: Vec<String>,
+    /// Follow or unfollow one bundle on this machine: applied to the state read under the lock,
+    /// so bundles followed by another envira process are kept.
+    SaveBundle {
+        bundle: String,
+        follow: bool,
         /// Ids shown so far (a first run counts the whole catalog).
         seen: BTreeSet<String>,
     },
@@ -1280,7 +1281,9 @@ impl App {
                     .as_ref()
                     .map(|s| s.bundles.clone())
                     .unwrap_or_default();
+                let follow;
                 if let Some(pos) = kept.iter().position(|x| *x == b) {
+                    follow = false;
                     kept.remove(pos);
                     let others: BTreeSet<String> = kept
                         .iter()
@@ -1298,6 +1301,7 @@ impl App {
                     self.set_wanted(&dropped, false);
                     self.notify(format!("No longer following {name}"));
                 } else {
+                    follow = true;
                     kept.push(b.clone());
                     self.set_wanted(&self.catalog.bundle_items(&b), true);
                     let missing = self.missing_items(&b);
@@ -1309,11 +1313,12 @@ impl App {
                     ));
                 }
                 let state = self.state.get_or_insert_with(State::default);
-                state.bundles = kept.clone();
+                state.bundles = kept;
                 let seen = state.seen.clone();
                 return vec![
-                    Cmd::SaveBundles {
-                        bundles: kept,
+                    Cmd::SaveBundle {
+                        bundle: b,
+                        follow,
                         seen,
                     },
                     Cmd::Refresh(Fetch::CacheOnly),
@@ -2362,8 +2367,15 @@ pub mod tests {
         let first = a.bundle_ids()[0].clone();
         let cmds = a.on_key(key(KeyCode::Char(' ')));
         assert!(matches!(
-            cmds[..],
-            [Cmd::SaveBundles { .. }, Cmd::Refresh(_)]
+            &cmds[..],
+            [
+                Cmd::SaveBundle {
+                    bundle,
+                    follow: true,
+                    ..
+                },
+                Cmd::Refresh(_)
+            ] if bundle == &first
         ));
         assert!(a.subscribed(&first));
     }
@@ -2400,8 +2412,15 @@ pub mod tests {
             .unwrap();
         let cmds = a.on_key(key(KeyCode::Char(' ')));
         assert!(matches!(
-            cmds[..],
-            [Cmd::SaveBundles { .. }, Cmd::Refresh(_)]
+            &cmds[..],
+            [
+                Cmd::SaveBundle {
+                    bundle,
+                    follow: true,
+                    ..
+                },
+                Cmd::Refresh(_)
+            ] if bundle == "ai-agents"
         ));
         assert!(a.selected.contains("codex"));
     }
@@ -2447,8 +2466,15 @@ pub mod tests {
             .unwrap();
         let cmds = a.on_key(key(KeyCode::Char(' ')));
         assert!(matches!(
-            cmds[..],
-            [Cmd::SaveBundles { .. }, Cmd::Refresh(_)]
+            &cmds[..],
+            [
+                Cmd::SaveBundle {
+                    bundle,
+                    follow: true,
+                    ..
+                },
+                Cmd::Refresh(_)
+            ] if bundle == "ai-agents"
         ));
         assert!(
             a.state
