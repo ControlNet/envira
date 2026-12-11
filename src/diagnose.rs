@@ -47,7 +47,34 @@ const RULES: &[Rule] = &[
         transient: false,
     },
     Rule {
-        re: r"curl: \((5|6|7|16|18|28|35|52|55|56|92)\)|Temporary failure in name resolution|Could not resolve host|Connection reset by peer|Connection timed out|Connection refused|Network is unreachable|TLS handshake timeout|unexpected EOF|error sending request|operation timed out|The requested URL returned error: 5\d\d|HTTP 5\d\d|HTTP 429|502 Bad Gateway|503 Service Unavailable|504 Gateway Time-?out",
+        re: concat!(
+            r"(?i)",
+            r"curl: \((5|6|7|16|18|28|35|52|55|56|92)\)",
+            r"|RPC failed;(?: HTTP \d+)? curl (5|6|7|16|18|28|35|52|55|56|92)\b",
+            r"|GnuTLS recv error",
+            r"|fatal: early EOF",
+            r"|Temporary failure in name resolution",
+            r"|Temporary failure resolving '",
+            r"|Could not resolve host",
+            r"|Could not connect to ",
+            r"|Connection failed",
+            r"|Connection reset by peer",
+            r"|Connection timed out",
+            r"|Connection refused",
+            r"|Network is unreachable",
+            r"|TLS handshake timeout",
+            r"|unexpected EOF",
+            r"|error sending request",
+            r"|operation timed out",
+            r"|read timed out|ReadTimeoutError|ConnectTimeoutError",
+            r"|i/o timeout",
+            r"|stream error: stream ID \d+",
+            r"|(?-i:\b(?:ECONNRESET|ETIMEDOUT|ECONNREFUSED|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ESOCKETTIMEDOUT)\b)",
+            r"|socket hang up",
+            r"|The requested URL returned error: 5\d\d",
+            r"|HTTP 5\d\d|HTTP 429",
+            r"|502 Bad Gateway|503 Service Unavailable|504 Gateway Time-?out",
+        ),
         kind: "network",
         hint: "a download failed on the network; envira retries, or check the connection/proxy and run `envira retry`",
         transient: true,
@@ -194,6 +221,101 @@ mod tests {
             Some(("network", true))
         );
         assert_eq!(kind("error: could not compile `foo`"), None);
+    }
+
+    #[test]
+    fn recognises_non_curl_network_failures() {
+        let cases = [
+            // Go HTTP/2 stream error and dial/read failures.
+            r#"go: github.com/go-openapi/validate@v0.17.0: read "https://proxy.golang.org/github.com/go-openapi/validate/@v/v0.17.0.zip": stream error: stream ID 129; INTERNAL_ERROR; received from peer"#,
+            r#"go: github.com/x/y@latest: Get "https://proxy.golang.org/github.com/x/y/@v/list": dial tcp 142.250.1.1:443: i/o timeout"#,
+            "read tcp 10.0.0.2:5555->142.250.1.1:443: read: connection reset by peer",
+            // npm / Node.js transport errors.
+            "npm error code ECONNRESET",
+            "npm error network request to https://registry.npmjs.org/pm2 failed, reason: connect ETIMEDOUT 104.16.0.1:443",
+            "npm error network request to https://registry.npmjs.org/pm2 failed, reason: socket hang up",
+            "npm error code EAI_AGAIN",
+            // git transport errors.
+            "error: RPC failed; curl 56 GnuTLS recv error (-54): Error in the pull function.",
+            "error: RPC failed; HTTP 200 curl 18 transfer closed with outstanding read data remaining",
+            "fatal: unable to access 'https://github.com/org/repo.git/': GnuTLS recv error (-110): The TLS connection was non-properly terminated.",
+            "fatal: early EOF",
+            // Python / pip / urllib3 timeouts.
+            r#"ReadTimeoutError("HTTPSConnectionPool(host='files.pythonhosted.org', port=443): Read timed out.")"#,
+            // apt fetch/connect failures.
+            "E: Failed to fetch http://archive.ubuntu.com/ubuntu/pool/main/x.deb  Connection failed [IP: 91.189.91.82 80]",
+            "Err:5 http://archive.ubuntu.com/ubuntu noble/main amd64 x  Could not connect to archive.ubuntu.com:80, connection timed out",
+            "Err:1 http://archive.ubuntu.com/ubuntu noble InRelease\n  Temporary failure resolving 'archive.ubuntu.com'",
+            // Case-insensitive match keeps plain connection refused behaviour.
+            "connect: connection refused",
+        ];
+        for log in cases {
+            assert_eq!(kind(log), Some(("network", true)), "log: {log}");
+        }
+    }
+
+    #[test]
+    fn network_rule_does_not_swallow_other_failures() {
+        // apt and git 404s must not turn into transient network errors.
+        assert_eq!(
+            kind(
+                "E: Failed to fetch http://archive.ubuntu.com/ubuntu/pool/main/x.deb  404  Not Found [IP: 91.189.91.82 80]"
+            ),
+            None
+        );
+        assert_eq!(
+            kind(
+                "E: Failed to fetch http://archive.ubuntu.com/ubuntu/pool/main/x.deb 404 Not Found"
+            ),
+            Some(("not found", false))
+        );
+        assert_eq!(
+            kind("error: RPC failed; HTTP 404 curl 22 The requested URL returned error: 404"),
+            Some(("not found", false))
+        );
+        assert_eq!(
+            kind("npm error 404 Not Found - GET https://registry.npmjs.org/nope - Not found"),
+            Some(("not found", false))
+        );
+        // Permanent HTTP/tool/build failures stay non-transient.
+        for log in [
+            "E: Failed to fetch http://archive.ubuntu.com/ubuntu/pool/main/x.deb  403  Forbidden [IP: 91.189.91.82 80]",
+            "error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403",
+            "npm error code E404",
+            "npm error code ERESOLVE",
+            "go: github.com/x/y@v1.0.0: reading github.com/x/y/go.mod: unknown revision v1.0.0",
+            "fatal: repository 'https://github.com/org/nonexistent.git/' not found",
+            "error[E0425]: cannot find value `foo` in this scope",
+            "Could not resolve './missing.js'",
+        ] {
+            assert_eq!(kind(log), None, "log: {log}");
+        }
+        // Specific rules ahead of `network` keep priority.
+        assert_eq!(
+            kind("HTTP 429\nAPI rate limit exceeded"),
+            Some(("rate limit", false))
+        );
+        assert_eq!(
+            kind("tar: Unexpected EOF in archive\ntar: Cannot write: No space left on device"),
+            Some(("disk full", false))
+        );
+        assert_eq!(
+            kind(
+                "E: Could not get lock /var/lib/apt/lists/lock\nE: Failed to fetch http://archive.ubuntu.com/x  Connection failed"
+            ),
+            Some(("package manager busy", true))
+        );
+        assert_eq!(
+            kind("error: externally-managed-environment"),
+            Some(("PEP 668", false))
+        );
+        // Rules after `network` keep their diagnosis.
+        assert_eq!(kind("npm error code EACCES"), Some(("permission", false)));
+        assert_eq!(kind("sudo: a password is required"), Some(("sudo", false)));
+        assert_eq!(
+            kind("bash: line 1: go: command not found"),
+            Some(("missing command", false))
+        );
     }
 
     #[test]
