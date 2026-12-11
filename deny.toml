@@ -1,0 +1,6 @@
+# Used by `cargo deny check advisories`.
+[advisories]
+yanked = "warn"
+ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "chrono is marked unmaintained with no fixed version; replacing chrono is out of scope" },
+]
