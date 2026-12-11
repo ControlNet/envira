@@ -10,7 +10,7 @@ commands for scripts and Dockerfiles.
 
 - Linux x86_64 and aarch64: Ubuntu/Debian, Fedora/RHEL, Arch/Manjaro, openSUSE. A single static
   binary with no dependencies.
-- macOS on Apple Silicon, with Homebrew.
+- macOS (Apple Silicon and Intel), with Homebrew.
 - With or without sudo: without it, envira picks user-scope routes.
 
 ![envira dashboard: bundles, tools with installed and latest versions, and what is selected](https://raw.githubusercontent.com/ControlNet/envira/main/assets/tui-dashboard.webp)
@@ -42,12 +42,19 @@ envira install full        # a bundle: installs it, and this machine follows it
 envira install             # later: whatever the followed bundles miss (new catalog items too)
 envira install bat yazi    # some tools or configs, with their dependencies (not followed)
 envira plan                # what `envira install` would do, without doing it
-envira update              # update outdated tools in place
+envira update              # update outdated tools in place, with links to release notes
 envira retry               # retry what failed or was blocked in the last run
 envira self-update         # update envira itself (--check, --version 0.1.1 to go back)
 envira log / explain <id>  # logs of the last run; why an item has its status
 envira doctor              # machine facts, catalog layers, PATH, shell integration
+envira doctor --fix        # also rewrite missing shell setup and adopt tools installed by hand
+envira export > my.toml    # this machine's bundles and items, as a file
+envira install --from my.toml  # on another machine: install the same set
 ```
+
+`envira export` writes only the bundles this machine follows and the tools and configs envira
+installed outside them, nothing about the machine itself. On import, ids the catalog no longer
+has are skipped with a warning.
 
 Before anything runs, the plan lists each step, why it is there, and the exact commands:
 
@@ -91,7 +98,8 @@ Bundles (`envira install <bundle>`):
 - macOS: install [Homebrew](https://brew.sh) first; envira uses it for most tools and does not
   install it itself. Without it, only tools with another route (cargo, pipx, npm, vendor scripts)
   are available. Linux-only items (Docker, the default-shell and sysctl configs) show as n/a.
-  Intel Macs are not supported yet.
+  Homebrew has stopped publishing prebuilt Intel packages for most formulae, so on an Intel
+  Mac it builds them from source and installs take much longer.
 - envira uses the catalog published at `boot.controlnet.space/envira/catalog.toml`, so new tools
   arrive without a new release. It is cached for an hour, and it falls back to the cache and
   then to the catalog built into the binary. `--no-remote` uses only the built-in one.
@@ -105,7 +113,8 @@ Bundles (`envira install <bundle>`):
 `--json` prints JSON on stdout and nothing else:
 
 - `status`, `plan`, `doctor`, `explain <id>`, `log`, `log --list`, `update --check`, `adopt`,
-  `catalog check` and `catalog show` print one JSON document.
+  `export`, `catalog check` and `catalog show` print one JSON document. `doctor --fix` needs
+  `-y` with `--json` and adds a `fixes` list.
 - `install`, `update`, `retry`, `config apply` and `config revert` print one object per line
   (NDJSON), each with an `event` key:
   - `plan` comes first. A run then prints `unit_started`, `line` (`-q` keeps only envira's own
