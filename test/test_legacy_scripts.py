@@ -145,3 +145,16 @@ class TestLegacyScripts(unittest.TestCase):
         self.assertIn("check_codex_network_access", verify_text)
         self.assertIn('section == "[sandbox_workspace_write]"', verify_text)
         self.assertIn('check_optional_cmd "spf"', verify_text)
+
+    def test_zellij_config_fetches_fix_script_from_main_branch(self):
+        for rel_path in ("run.sh", "run_user.sh", "catalog/terminal.toml"):
+            text = (REPO_ROOT / rel_path).read_text()
+
+            self.assertIn(
+                "https://raw.githubusercontent.com/ControlNet/envira/main/files/fix_zellij_kdl.py",
+                text,
+            )
+            self.assertNotIn(
+                "https://raw.githubusercontent.com/ControlNet/envira/master/files/fix_zellij_kdl.py",
+                text,
+            )

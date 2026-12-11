@@ -65,7 +65,7 @@ depends = ["zellij", "python3", "curl"]
 check = "grep -Eq '^[[:space:]]*default_mode[[:space:]]+\"locked\"' \"$HOME/.config/zellij/config.kdl\""
 # The file is kept before the script edits it, and revert puts it back. An envira older than
 # 0.1.6 (no `fs keep`) edits it without a backup, as it did before.
-apply = "{ {envira} fs keep ~/.config/zellij/config.kdl || ! {envira} fs keep --help >/dev/null 2>&1; } && curl -fsSL https://raw.githubusercontent.com/ControlNet/envira/master/files/fix_zellij_kdl.py | python3"
+apply = "{ {envira} fs keep ~/.config/zellij/config.kdl || ! {envira} fs keep --help >/dev/null 2>&1; } && curl -fsSL https://raw.githubusercontent.com/ControlNet/envira/main/files/fix_zellij_kdl.py | python3"
 revert = "{envira} fs restore ~/.config/zellij/config.kdl"
 
 [tools.herdr]
