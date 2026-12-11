@@ -3,7 +3,7 @@
 #   curl -fsSL https://boot.controlnet.space/envira | bash
 # Arguments after `bash -s --` are passed to envira instead, e.g. for a Dockerfile or CI:
 #   curl -fsSL https://boot.controlnet.space/envira | bash -s -- install full -y
-# Linux (x86_64, aarch64): a static musl binary, no dependencies. macOS: Apple Silicon. Its
+# Linux (x86_64, aarch64): a static musl binary, no dependencies. macOS: Apple Silicon and Intel. Its
 # SHA-256 is checked against the release's checksum file before it is installed.
 #   ENVIRA_VERSION=v0.1.6    a release tag instead of the latest release
 #   ENVIRA_BASE_URL=URL      where envira-<arch>-<os> and its .sha256 are (a mirror, CI)
@@ -33,7 +33,6 @@ main() {
     aarch64 | arm64) arch=aarch64 ;;
     *) fail "no envira build for $(uname -m); x86_64 and aarch64 are available." ;;
   esac
-  [ "$os-$arch" != macos-x86_64 ] || fail "no envira build for Intel Macs yet; Apple Silicon only."
 
   repo="https://github.com/ControlNet/envira/releases"
   if [ -n "${ENVIRA_BASE_URL:-}" ]; then

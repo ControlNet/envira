@@ -178,3 +178,43 @@ class TestEnviraSh(unittest.TestCase):
             self.assertIn("checksum mismatch", res.stderr)
             self.assertFalse(marker.exists(), "tampered binary must never be executed")
             self.assertFalse((install_dir / "envira").exists())
+
+    def test_selects_macos_assets_for_intel_and_apple_silicon(self):
+        cases = [
+            ("x86_64", "envira-x86_64-macos"),
+            ("arm64", "envira-aarch64-macos"),
+        ]
+        for machine, asset in cases:
+            with self.subTest(machine=machine, asset=asset):
+                with tempfile.TemporaryDirectory() as root_str:
+                    root = Path(root_str)
+                    tmpdir = root / "tmp"
+                    tmpdir.mkdir()
+                    install_dir = root / "bin"
+                    fakebin = root / "fakebin"
+                    fakebin.mkdir()
+                    uname = fakebin / "uname"
+                    uname.write_text(
+                        "#!/bin/sh\n"
+                        'case "${1:-}" in\n'
+                        "  -s) echo Darwin ;;\n"
+                        f"  -m) echo {machine} ;;\n"
+                        "  *) echo Darwin ;;\n"
+                        "esac\n"
+                    )
+                    uname.chmod(0o755)
+
+                    payload = b"#!/bin/sh\necho envira 9.9.9\n"
+                    sha = f"{hashlib.sha256(payload).hexdigest()}  {asset}\n".encode()
+                    path_env = f"{fakebin}:{os.environ['PATH']}"
+
+                    with StaticSite({asset: payload, f"{asset}.sha256": sha}) as base_url:
+                        res = self._run_installer(
+                            base_url, install_dir, tmpdir, extra_env={"PATH": path_env}
+                        )
+
+                    self.assertEqual(
+                        res.returncode, 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+                    )
+                    self.assertIn(f"Downloading {asset}", res.stdout)
+                    self.assertEqual((install_dir / "envira").read_bytes(), payload)
