@@ -1242,8 +1242,8 @@ pub fn as_script(plan: &Plan) -> String {
         for st in &u.steps {
             let cmd = st.cmd.as_deref().map(by_hand);
             let line = match (&st.check, &st.only_if, &cmd) {
-                (_, Some(c), Some(cmd)) => format!("if {c}; then {cmd}; fi"),
-                (Some(c), None, Some(cmd)) => format!("{c} || {{ {cmd}; }}"),
+                (_, Some(c), Some(cmd)) => format!("if {c}\n  then\n    {cmd}\n  fi"),
+                (Some(c), None, Some(cmd)) => format!("{{ {c}\n  }} || {{\n    {cmd}\n  }}"),
                 (None, None, Some(cmd)) => cmd.clone(),
                 (_, _, None) => format!(
                     "echo {} >&2; false",
@@ -1769,6 +1769,82 @@ mod tests {
     }
 
     #[test]
+    fn as_script_handles_commands_and_conditions_ending_in_comments() {
+        let d = tempfile::tempdir().unwrap();
+        let out = d.path().join("out");
+        let unit = Unit {
+            entry: String::new(),
+            id: "cfg".into(),
+            kind: Kind::Config,
+            action: Action::Apply,
+            via: "config".into(),
+            scope: Scope::User,
+            steps: vec![
+                // check fails (with trailing comment) -> command runs (with trailing comment).
+                UnitStep {
+                    label: "apply-runs".into(),
+                    check: Some("false\n# check comment".into()),
+                    cmd: Some("echo apply-ran >> \"$OUT\"\n# cmd comment".into()),
+                    ..Default::default()
+                },
+                // check passes (with trailing comment) -> command is skipped.
+                UnitStep {
+                    label: "apply-skips".into(),
+                    check: Some("true # inline comment".into()),
+                    cmd: Some("echo apply-skipped >> \"$OUT\"\n# cmd comment".into()),
+                    ..Default::default()
+                },
+                // only_if passes (with trailing comment) -> command runs (with trailing comment).
+                UnitStep {
+                    label: "revert-runs".into(),
+                    only_if: Some("true\n# only_if comment".into()),
+                    cmd: Some("echo revert-ran >> \"$OUT\"\n# cmd comment".into()),
+                    ..Default::default()
+                },
+                // only_if fails (with trailing comment) -> command is skipped.
+                UnitStep {
+                    label: "revert-skips".into(),
+                    only_if: Some("false # inline comment".into()),
+                    cmd: Some("echo revert-skipped >> \"$OUT\"\n# cmd comment".into()),
+                    ..Default::default()
+                },
+                // Unconditional step keeps its text unchanged.
+                UnitStep {
+                    label: "plain".into(),
+                    cmd: Some("echo plain >> \"$OUT\"".into()),
+                    ..Default::default()
+                },
+            ],
+            verify: vec![],
+            deps: vec![],
+            reason: "requested".into(),
+            expect: None,
+            resumed: vec![],
+            route: String::new(),
+        };
+        let script = as_script(&Plan {
+            units: vec![unit],
+            skipped: vec![],
+        });
+        assert!(
+            script.contains("\n  echo plain >> \"$OUT\"\n"),
+            "unconditional step should stay verbatim:\n{script}"
+        );
+        let st = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .current_dir(d.path())
+            .env("OUT", &out)
+            .status()
+            .unwrap();
+        assert!(st.success(), "{script}");
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            "apply-ran\nrevert-ran\nplain\n"
+        );
+    }
+
+    #[test]
     fn a_retried_update_of_a_tool_now_gone_installs_it() {
         let mut t = RetryTargets::new([("go", "update"), ("bat", "update"), ("fd", "install")]);
         assert_eq!(t.take_gone(&set(&["bat"])), ["go"]);
@@ -1885,7 +1961,7 @@ mod tests {
             skipped: vec![],
         });
         assert!(
-            script.ends_with("  undo b\n  if check c; then undo c; fi\n)\n"),
+            script.ends_with("  undo b\n  if check c\n  then\n    undo c\n  fi\n)\n"),
             "{script}"
         );
         // Steps go by identity, not position: one the catalog moved since is still done, and
