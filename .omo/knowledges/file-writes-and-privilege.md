@@ -130,7 +130,8 @@
   its full check (`Planner::retrying`): the leading steps matching `done_steps` are left out,
   the step that failed runs again as it is (it may have undone part of its change), and the
   steps after it carry `only_if` = their apply check (run only while their change is in place;
-  `as_script` writes `if check; then cmd; fi`). Plain `config revert` is unchanged.
+  `as_script` writes `if check`, `then`, `cmd`, `fi` on lines of their own, so a command ending
+  in a comment cannot swallow the `fi`). Plain `config revert` is unchanged.
   The retried unit carries the left-out steps (`Unit.resumed`) and counts them as done, so a
   second failure does not lose them. A revert also writes each finished step to
   `<run dir>/<id>.steps` (JSON string per line, inherited ones first in one write); a unit

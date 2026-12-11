@@ -35,9 +35,11 @@ pipx-managed one still counts as pipx (the path decides).
 - Ownership: the new file gets the old file's uid/gid when envira is root (`sudo envira
   self-update` on a root-owned /usr/local/bin/envira must stay root-owned; the first version
   chowned it to SUDO_USER).
-- Non-writable directory: stage and check it in a tempdir as the user, then
-  `sudo install -m 755 -o <uid> -g <gid> staged <dir>/.envira.new.<pid>` and `sudo mv -f` over
-  the binary (a rename in one directory: the old binary stays until the swap).
+- Non-writable directory: write the checksum-verified download to a temp file (not run there:
+  the temp dir may be mounted noexec), `sudo install -m 755 -o <uid> -g <gid>` it as
+  `<dir>/.envira.new.<pid>`, check its `--version` there as the user, then `sudo mv -f` over
+  the binary (a rename in one directory: the old binary stays until the swap). A failed check
+  removes the new file with `sudo rm -f`. sudo is now asked before the check (changed after 0.1.7).
 - A package-manager update that leaves `--version` at the old version returns `Unchanged(1)`, not
   `Updated` (the TUI would offer a restart into the old version). A pip install outside the
   home is refused (`pip --user` would install a second copy elsewhere).
