@@ -3202,4 +3202,34 @@ mod tests {
         a.on_key(key(KeyCode::Char('K')));
         assert_eq!(a.detail_scroll, at_bottom - 1);
     }
+
+    #[test]
+    fn selected_preview_matches_enter_after_a_user_mode_run() {
+        let mut a = app();
+        let mut f = (*a.facts).clone();
+        f.privilege = crate::facts::Privilege::Sudo {
+            passwordless: false,
+        };
+        a.facts = std::sync::Arc::new(f);
+        a.selected = ["nmap".to_string(), "lsd".to_string()].into();
+        a.on_key(key(KeyCode::Enter));
+        a.on_key(key(KeyCode::Enter));
+        a.on_key(key(KeyCode::Right));
+        a.on_key(key(KeyCode::Enter));
+        let cmds = a.on_key(key(KeyCode::Enter));
+        let [Cmd::StartRun { plan, .. }] = cmds.as_slice() else {
+            panic!("{cmds:?}");
+        };
+        a.start_run(plan.clone(), "r1".into(), None);
+        a.on_exec(crate::exec::Event::Finished(Default::default()));
+        a.on_key(key(KeyCode::Enter));
+        let snap = a.snap.clone().unwrap();
+        a.on_snapshot(snap, None);
+        a.selected = ["nmap".to_string()].into();
+        let s = render(&a, 140, 40);
+        assert!(
+            s.contains("Selected 1 · 1 step") && s.contains("+ nmap"),
+            "Selected preview stayed in user mode\n{s}"
+        );
+    }
 }

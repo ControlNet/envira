@@ -1469,6 +1469,7 @@ impl App {
                     command: title.split_whitespace().next().unwrap_or("run").to_string(),
                 };
                 self.plan = None;
+                self.user_mode = false;
                 self.selected.clear();
                 return vec![cmd];
             }
@@ -1950,6 +1951,80 @@ pub mod tests {
             a.toast_text()
                 .unwrap()
                 .starts_with("Nothing to do in user mode")
+        );
+    }
+
+    #[test]
+    fn user_mode_resets_after_starting_a_user_mode_run() {
+        // Return to the dashboard after a user-mode run: preview matches what Enter plans.
+        let mut a = asking_sudo(&["nmap", "lsd"]);
+        a.on_key(key(KeyCode::Enter));
+        a.on_key(key(KeyCode::Right));
+        a.on_key(key(KeyCode::Enter));
+        assert!(a.user_mode);
+        let cmds = a.on_key(key(KeyCode::Enter));
+        let [Cmd::StartRun { plan, .. }] = cmds.as_slice() else {
+            panic!("{cmds:?}");
+        };
+        // The run itself uses the user-mode plan as made.
+        assert!(!plan.needs_sudo(&a.facts));
+        let ids: Vec<&str> = plan.units.iter().map(|u| u.id.as_str()).collect();
+        assert!(ids.contains(&"lsd") && !ids.contains(&"nmap"), "{ids:?}");
+        a.start_run(plan.clone(), "r1".into(), None);
+        for i in 0..plan.units.len() {
+            a.on_exec(Event::UnitFinished(
+                i,
+                Outcome::Ok { version: None },
+                Duration::from_secs(1),
+            ));
+        }
+        a.on_exec(Event::Finished(RunRecord::default()));
+        a.on_key(key(KeyCode::Enter));
+        assert_eq!(a.screen, Screen::Dashboard);
+        let snap = a.snap.clone().unwrap();
+        a.on_snapshot(snap, None);
+        assert!(!a.user_mode);
+        a.selected = ["nmap".to_string()].into();
+        let preview = a.make_selection_plan(&["nmap".into()]);
+        assert_eq!(preview.units.len(), 1, "{preview:?}");
+        assert!(preview.needs_sudo(&a.facts));
+        a.on_key(key(KeyCode::Enter));
+        assert_eq!(a.screen, Screen::Plan);
+        assert_eq!(a.plan.as_ref().unwrap().0.units.len(), 1);
+
+        // Retry from the run screen still retries what failed in the user-mode run.
+        let mut a = asking_sudo(&["nmap", "lsd"]);
+        a.on_key(key(KeyCode::Enter));
+        a.on_key(key(KeyCode::Right));
+        a.on_key(key(KeyCode::Enter));
+        let cmds = a.on_key(key(KeyCode::Enter));
+        let [Cmd::StartRun { plan, .. }] = cmds.as_slice() else {
+            panic!("{cmds:?}");
+        };
+        let lsd_idx = plan.units.iter().position(|u| u.id == "lsd").unwrap();
+        a.start_run(plan.clone(), "r2".into(), None);
+        a.on_exec(Event::UnitFinished(
+            lsd_idx,
+            Outcome::Failed("exit 1".into()),
+            Duration::from_secs(1),
+        ));
+        a.on_exec(Event::Finished(RunRecord::default()));
+        a.on_key(key(KeyCode::Char('r')));
+        let snap = a.snap.clone().unwrap();
+        a.on_snapshot(snap, None);
+        assert_eq!(a.screen, Screen::Plan);
+        let retry_ids: Vec<&str> = a
+            .plan
+            .as_ref()
+            .unwrap()
+            .0
+            .units
+            .iter()
+            .map(|u| u.id.as_str())
+            .collect();
+        assert!(
+            retry_ids.contains(&"lsd") && !retry_ids.contains(&"nmap"),
+            "{retry_ids:?}"
         );
     }
 
