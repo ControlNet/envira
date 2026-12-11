@@ -72,16 +72,16 @@ main() {
   [ -n "$want" ] && [ "$want" = "$got" ] ||
     fail "checksum mismatch for $asset (expected ${want:-nothing}, got $got); nothing was installed."
 
-  chmod 755 "$tmp/$asset"
-  version=$("$tmp/$asset" --version) || fail "the downloaded envira does not run on this machine."
   mkdir -p "$dir" || fail "cannot create $dir"
   # `mv` onto a directory (or a link to one) would move envira into it and succeed.
   [ ! -d "$dir/envira" ] || fail "$dir/envira is a directory; move it away and run this again."
-  # Replace atomically: a running envira keeps its old file. Staged under a name of its own in
-  # the same directory, so the last step is a rename that cannot meet another file.
+  # Stage in the install dir before checking `--version`: /tmp may be mounted noexec, while the
+  # install dir must allow execution. A unique name in the same directory makes the final move
+  # an atomic rename that cannot meet another file, and a running envira keeps its old file.
   staged=$(mktemp "$dir/.envira.XXXXXX") || fail "cannot write to $dir"
-  mv -f "$tmp/$asset" "$staged"
+  mv -f "$tmp/$asset" "$staged" || fail "could not stage envira in $dir"
   chmod 755 "$staged"
+  version=$("$staged" --version) || fail "the downloaded envira does not run on this machine."
   mv -f "$staged" "$dir/envira" || fail "could not install $dir/envira"
   staged=""
   printf "${GREEN}${BOLD}[envira]${RESET} %s installed to %s\n" "$version" "$dir/envira"
