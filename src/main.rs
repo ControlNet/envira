@@ -66,7 +66,7 @@ fn reads_only(c: &Option<Command>) -> bool {
                 | Command::Plan { .. }
                 | Command::Log { .. }
                 | Command::Explain { .. }
-                | Command::Doctor { .. }
+                | Command::Doctor { fix: false, .. }
                 | Command::Export { .. }
                 | Command::Catalog { .. }
         )
@@ -190,7 +190,9 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             Some(Command::Log {
                 item, run, json, ..
             }) => commands::log(&sess, item.as_deref(), run.as_deref(), json),
-            Some(Command::Doctor { json }) => commands::doctor(&sess, json).await,
+            Some(Command::Doctor { json, fix, yes }) => {
+                commands::doctor(&sess, json, fix, yes).await
+            }
             Some(Command::Export { file, json }) => commands::export(&sess, file.as_deref(), json),
             Some(Command::Explain { item, json }) => commands::explain(&sess, &item, json).await,
             Some(
@@ -214,4 +216,18 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
     // reader that may never read it (see `run_plan`).
     rt.shutdown_background();
     code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doctor_fix_is_not_read_only() {
+        let plain = Cli::try_parse_from(["envira", "doctor"]).unwrap();
+        assert!(reads_only(&plain.command));
+        let fix = Cli::try_parse_from(["envira", "doctor", "--fix", "-y", "--json"]).unwrap();
+        assert!(!reads_only(&fix.command));
+        assert!(fix.command.as_ref().is_some_and(Command::json));
+    }
 }

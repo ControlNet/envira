@@ -147,6 +147,12 @@ pub enum Command {
         /// Print JSON instead of text.
         #[arg(long)]
         json: bool,
+        /// Repair shell integration and adopt tools installed outside envira.
+        #[arg(long)]
+        fix: bool,
+        /// With --fix: do not ask for confirmation.
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// Export the bundles and items managed on this machine.
     Export {
@@ -216,7 +222,7 @@ impl Command {
             | Command::Plan { json, .. }
             | Command::Log { json, .. }
             | Command::Explain { json, .. }
-            | Command::Doctor { json }
+            | Command::Doctor { json, .. }
             | Command::Export { json, .. } => *json,
             Command::Install { run, .. }
             | Command::Update { run, .. }

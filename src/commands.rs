@@ -143,6 +143,9 @@ struct Doctor<'a> {
     shell_integration: Vec<RcFile>,
     /// rc lines that duplicate the managed environment.
     rc_duplicates: Vec<String>,
+    /// Fixes applied by `--fix` (absent without `--fix`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fixes: Option<Vec<FixResult>>,
 }
 
 #[derive(Serialize)]
@@ -172,14 +175,29 @@ struct RcFile {
     ok: bool,
 }
 
-pub async fn doctor(sess: &Session, json: bool) -> Result<i32> {
+pub async fn doctor(sess: &Session, json: bool, fix: bool, yes: bool) -> Result<i32> {
+    let (d, code) = doctor_run(sess, json, fix, yes, std::io::stdin().is_terminal()).await?;
+    if json {
+        crate::json::print(&d)?;
+    }
+    Ok(code)
+}
+
+async fn doctor_run<'a>(
+    sess: &'a Session,
+    json: bool,
+    fix: bool,
+    yes: bool,
+    interactive: bool,
+) -> Result<(Doctor<'a>, i32)> {
     let f = &sess.facts;
     let (paths, facts) = (sess.paths.clone(), sess.facts.clone());
     let install = tokio::task::spawn_blocking(move || {
         let (exe, channel) = crate::selfupdate::this_install(&facts).ok()?;
         // Asks the network only where notices would (not in CI, not when opted out, not for a
         // source build); a cached answer is still shown.
-        let fetch = if crate::selfupdate::check_enabled()
+        let fetch = if !cfg!(test)
+            && crate::selfupdate::check_enabled()
             && channel != crate::selfupdate::Channel::Source
         {
             crate::latest::Fetch::IfStale
@@ -238,6 +256,7 @@ pub async fn doctor(sess: &Session, json: bool) -> Result<i32> {
         path,
         shell_integration,
         rc_duplicates: vec![],
+        fixes: None,
     };
     // The text shows the machine before probing the tools, which can take a while.
     if !json {
@@ -247,9 +266,7 @@ pub async fn doctor(sess: &Session, json: bool) -> Result<i32> {
     let state = sess.state()?;
     let snap = sess.snapshot(state.as_ref()).await;
     d.rc_duplicates = shellenv::rc_duplicates(&sess.catalog, f, &snap.present());
-    if json {
-        crate::json::print(&d)?;
-    } else if !d.rc_duplicates.is_empty() {
+    if !json && !d.rc_duplicates.is_empty() {
         println!(
             "rc lines that duplicate the managed environment (safe to remove once `envira env` ran):"
         );
@@ -257,7 +274,35 @@ pub async fn doctor(sess: &Session, json: bool) -> Result<i32> {
             println!("  {l}");
         }
     }
-    Ok(0)
+    if !fix {
+        return Ok((d, 0));
+    }
+    let planned = plan_fixes(sess, &d.shell_integration, &snap);
+    if planned.is_empty() {
+        d.fixes = Some(vec![]);
+        if !json {
+            println!();
+            println!("Nothing to fix.");
+        }
+        return Ok((d, 0));
+    }
+    if !json {
+        println!();
+        println!("Fixes:");
+        for f in &planned {
+            println!("  · {}", f.summary);
+        }
+    }
+    if !yes && !confirm_with("Apply them? [y/N]", json, interactive)? {
+        return Ok((d, 1));
+    }
+    let results = apply_fixes(sess, planned).await;
+    let ok = results.iter().all(|r| r.ok);
+    d.fixes = Some(results);
+    if !json {
+        print_fix_results(d.fixes.as_deref().unwrap_or(&[]), &sess.facts.home);
+    }
+    Ok((d, if ok { 0 } else { 1 }))
 }
 
 fn print_doctor(d: &Doctor) {
@@ -305,6 +350,178 @@ fn print_doctor(d: &Doctor) {
     println!("shell integration:");
     for r in &d.shell_integration {
         println!("  {} {}", if r.ok { "✓" } else { "✗" }, r.rc);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FixKind {
+    ShellEnv,
+    Adopt,
+}
+
+impl FixKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            FixKind::ShellEnv => "shell_env",
+            FixKind::Adopt => "adopt",
+        }
+    }
+}
+
+struct PlannedFix {
+    kind: FixKind,
+    summary: String,
+}
+
+/// Outcome of one fix applied by `doctor --fix`.
+#[derive(Debug, Serialize)]
+struct FixResult {
+    kind: &'static str,
+    summary: String,
+    ok: bool,
+    changed: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+fn short_path(path: &str, home: &std::path::Path) -> String {
+    let prefix = format!("{}/", home.display());
+    match path.strip_prefix(&prefix) {
+        Some(rest) => format!("~/{rest}"),
+        None => path.to_string(),
+    }
+}
+
+fn plan_fixes(sess: &Session, shell_integration: &[RcFile], snap: &Snapshot) -> Vec<PlannedFix> {
+    let mut fixes = Vec::new();
+    let missing_rcs: Vec<String> = shell_integration
+        .iter()
+        .filter(|r| !r.ok)
+        .map(|r| short_path(&r.rc, &sess.facts.home))
+        .collect();
+    let missing_env = shellenv::missing_files(&sess.paths);
+    if !missing_rcs.is_empty() || !missing_env.is_empty() {
+        let summary = match (missing_rcs.is_empty(), missing_env.is_empty()) {
+            (false, true) => format!(
+                "write envira's block into {} (envira env)",
+                missing_rcs.join(", ")
+            ),
+            (true, false) => format!(
+                "generate managed shell env files in {} (envira env)",
+                short_path(
+                    &sess.paths.config_dir.display().to_string(),
+                    &sess.facts.home
+                )
+            ),
+            (false, false) => format!(
+                "write envira's block into {} and generate managed shell env files (envira env)",
+                missing_rcs.join(", ")
+            ),
+            (true, true) => unreachable!(),
+        };
+        fixes.push(PlannedFix {
+            kind: FixKind::ShellEnv,
+            summary,
+        });
+    }
+    let adoptable: Vec<&str> = snap
+        .items
+        .iter()
+        .filter(|i| i.ownership == Some(Ownership::Adoptable))
+        .map(|i| i.id.as_str())
+        .collect();
+    if !adoptable.is_empty() {
+        let noun = if adoptable.len() == 1 {
+            "tool"
+        } else {
+            "tools"
+        };
+        fixes.push(PlannedFix {
+            kind: FixKind::Adopt,
+            summary: format!(
+                "record {} {noun} installed outside envira as managed: {} (envira adopt)",
+                adoptable.len(),
+                adoptable.join(", ")
+            ),
+        });
+    }
+    fixes
+}
+
+async fn apply_fixes(sess: &Session, planned: Vec<PlannedFix>) -> Vec<FixResult> {
+    let mut results = Vec::with_capacity(planned.len());
+    for fix in planned {
+        let res = match fix.kind {
+            FixKind::ShellEnv => {
+                let ctx = sess.exec_ctx("doctor".into(), true);
+                exec::regenerate_shell_env(&ctx).await
+            }
+            FixKind::Adopt => adopt_apply(sess, &[], false)
+                .await
+                .map(|r| r.adopted.into_iter().map(|t| t.id).collect())
+                .map_err(|e| format!("{e:#}")),
+        };
+        let (ok, changed, error) = match res {
+            Ok(changed) => (true, changed, None),
+            Err(e) => (false, vec![], Some(e)),
+        };
+        results.push(FixResult {
+            kind: fix.kind.as_str(),
+            summary: fix.summary,
+            ok,
+            changed,
+            error,
+        });
+    }
+    results
+}
+
+fn print_fix_results(results: &[FixResult], home: &std::path::Path) {
+    for r in results {
+        if !r.ok {
+            println!(
+                "  ✗ {}: {}",
+                r.summary,
+                r.error.as_deref().unwrap_or("failed")
+            );
+            continue;
+        }
+        match r.kind {
+            "shell_env" if r.changed.is_empty() => {
+                println!("  ✓ shell integration: already up to date");
+            }
+            "shell_env" => {
+                let files: Vec<String> = r.changed.iter().map(|p| short_path(p, home)).collect();
+                let noun = if files.len() == 1 { "file" } else { "files" };
+                println!(
+                    "  ✓ shell integration updated ({} {noun}): {}",
+                    files.len(),
+                    files.join(", ")
+                );
+            }
+            "adopt" if r.changed.is_empty() => {
+                println!("  ✓ adopt: nothing to adopt");
+            }
+            "adopt" => {
+                let noun = if r.changed.len() == 1 {
+                    "tool"
+                } else {
+                    "tools"
+                };
+                println!(
+                    "  ✓ adopted {} {noun}: {}",
+                    r.changed.len(),
+                    r.changed.join(", ")
+                );
+            }
+            _ => println!("  ✓ {}", r.summary),
+        }
+    }
+    if results
+        .iter()
+        .any(|r| r.kind == "shell_env" && r.ok && !r.changed.is_empty())
+    {
+        println!("Open a new shell (or `exec $SHELL`) to pick up the shell changes.");
     }
 }
 
@@ -1073,8 +1290,30 @@ fn print_outdated(o: &Outdated) {
     }
 }
 
-/// Records adoptable tools as managed so later updates and `status` treat them as envira's.
-pub async fn adopt(sess: &Session, items: &[String], dry_run: bool, json: bool) -> Result<i32> {
+#[derive(Serialize)]
+struct AdoptedTool {
+    id: String,
+    version: Option<String>,
+    via: String,
+    scope: state::Scope,
+}
+
+#[derive(Serialize)]
+struct SkippedAdopt {
+    id: String,
+    reason: &'static str,
+}
+
+#[derive(Serialize)]
+struct AdoptReport {
+    dry_run: bool,
+    adopted: Vec<AdoptedTool>,
+    skipped: Vec<SkippedAdopt>,
+}
+
+/// Core of `envira adopt`: acquires the run lock (unless `dry_run`), probes adoptable tools and
+/// records them as managed in state.toml. Reused by `doctor --fix`.
+async fn adopt_apply(sess: &Session, items: &[String], dry_run: bool) -> Result<AdoptReport> {
     let _lock = (!dry_run)
         .then(|| state::RunLock::acquire(&sess.paths, &sess.facts))
         .transpose()?;
@@ -1098,22 +1337,16 @@ pub async fn adopt(sess: &Session, items: &[String], dry_run: bool, json: bool) 
         let route: Option<&Route> = i.route.as_ref();
         let skip = match (i.ownership, route) {
             (Some(Ownership::Adoptable), Some(r)) => {
-                let version = i.method_version.as_deref().or(i.version.as_deref());
-                if !json {
-                    println!(
-                        "  adopt {:<24} {:<12} via {} ({})",
-                        id,
-                        version.unwrap_or("?"),
-                        r.via,
-                        r.scope
-                    );
-                }
+                let version = i.method_version.clone().or_else(|| i.version.clone());
                 if !dry_run && let Some(rec) = i.adoption() {
                     records.push((id.clone(), rec));
                 }
-                adopted.push(serde_json::json!({
-                    "id": id, "version": version, "via": r.via, "scope": r.scope,
-                }));
+                adopted.push(AdoptedTool {
+                    id: id.clone(),
+                    version,
+                    via: r.via.clone(),
+                    scope: r.scope,
+                });
                 continue;
             }
             (Some(Ownership::Managed), _) if explicit => "already managed",
@@ -1123,10 +1356,10 @@ pub async fn adopt(sess: &Session, items: &[String], dry_run: bool, json: bool) 
             _ if explicit => "not installed",
             _ => continue,
         };
-        if !json {
-            println!("  skip {id}: {skip}");
-        }
-        skipped.push(serde_json::json!({"id": id, "reason": skip}));
+        skipped.push(SkippedAdopt {
+            id: id.clone(),
+            reason: skip,
+        });
     }
     if !dry_run && !adopted.is_empty() {
         // A change to the state on disk: the TUI may have changed the selection meanwhile.
@@ -1135,15 +1368,33 @@ pub async fn adopt(sess: &Session, items: &[String], dry_run: bool, json: bool) 
             st.mark_all_seen(&sess.catalog);
         })?;
     }
+    Ok(AdoptReport {
+        dry_run,
+        adopted,
+        skipped,
+    })
+}
+
+/// Records adoptable tools as managed so later updates and `status` treat them as envira's.
+pub async fn adopt(sess: &Session, items: &[String], dry_run: bool, json: bool) -> Result<i32> {
+    let report = adopt_apply(sess, items, dry_run).await?;
     if json {
-        crate::json::print(&serde_json::json!({
-            "dry_run": dry_run,
-            "adopted": adopted,
-            "skipped": skipped,
-        }))?;
+        crate::json::print(&report)?;
         return Ok(0);
     }
-    let adopted = adopted.len();
+    for a in &report.adopted {
+        println!(
+            "  adopt {:<24} {:<12} via {} ({})",
+            a.id,
+            a.version.as_deref().unwrap_or("?"),
+            a.via,
+            a.scope
+        );
+    }
+    for s in &report.skipped {
+        println!("  skip {}: {}", s.id, s.reason);
+    }
+    let adopted = report.adopted.len();
     if adopted == 0 {
         println!("Nothing to adopt.");
     } else if dry_run {
@@ -1490,22 +1741,8 @@ async fn run_plan(
             },
         );
     }
-    if !opts.yes && !confirmed {
-        // With --json, stdout is the event stream: no question on it.
-        if json || !std::io::stdin().is_terminal() {
-            return Err(crate::json::coded(
-                "confirmation_required",
-                "refusing to run without confirmation; pass -y",
-            ));
-        }
-        print!("Proceed? [y/N] ");
-        std::io::stdout().flush()?;
-        let mut answer = String::new();
-        std::io::stdin().read_line(&mut answer)?;
-        if !matches!(answer.trim(), "y" | "Y" | "yes") {
-            aborted(json);
-            return Ok(1);
-        }
+    if !opts.yes && !confirmed && !confirm("Proceed? [y/N]", json)? {
+        return Ok(1);
     }
     let lock = state::RunLock::acquire(&sess.paths, &sess.facts)?;
     // The state on disk, read under the run lock: `state` was read before it, and a run that
@@ -1641,6 +1878,30 @@ async fn run_plan(
     } else {
         0
     })
+}
+
+/// Asks for y/N confirmation on stdin. Without a terminal or in JSON mode, fails with
+/// `confirmation_required` so nothing changes silently.
+fn confirm(prompt: &str, json: bool) -> Result<bool> {
+    confirm_with(prompt, json, std::io::stdin().is_terminal())
+}
+
+fn confirm_with(prompt: &str, json: bool, interactive: bool) -> Result<bool> {
+    if json || !interactive {
+        return Err(crate::json::coded(
+            "confirmation_required",
+            "refusing to run without confirmation; pass -y",
+        ));
+    }
+    print!("{prompt} ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    if !matches!(answer.trim(), "y" | "Y" | "yes") {
+        aborted(json);
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// The person said no to the run.
@@ -2296,5 +2557,308 @@ items = ["alpha"]
             crate::cli::Cli::try_parse_from(["envira", "install", "bat", "--from", "sel.toml"])
                 .is_err()
         );
+    }
+
+    fn doctor_fixture() -> (
+        tempfile::TempDir,
+        crate::app::Session,
+        std::sync::Arc<crate::runner::fake::FakeRunner>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut facts = crate::facts::Facts::sample(dir.path());
+        let paths = crate::state::Paths {
+            state_dir: dir.path().join(".local/state/envira"),
+            config_dir: dir.path().join(".config/envira"),
+            cache_dir: dir.path().join(".cache/envira"),
+        };
+        facts.state_dir = Some(paths.state_dir.clone());
+        let runner = std::sync::Arc::new(crate::runner::fake::FakeRunner::default());
+        let sess = crate::app::Session::fake(
+            crate::catalog::load::load(&[crate::catalog::load::embedded_layer()])
+                .unwrap()
+                .catalog,
+            facts,
+            paths,
+            runner.clone(),
+        );
+        (dir, sess, runner)
+    }
+
+    fn seed_adoptable_bat(runner: &crate::runner::fake::FakeRunner) {
+        runner
+            .rule("bat --version", 0, "bat 0.24.0\n")
+            .rule("command -v bat", 0, "/usr/bin/batcat\n")
+            .rule(
+                "dpkg-query -W -f='${Version}\\n' bat",
+                0,
+                "0.24.0-1build1\n",
+            );
+    }
+
+    #[tokio::test]
+    async fn doctor_fix_writes_rc_blocks_and_adopts_tools() {
+        let (dir, sess, runner) = doctor_fixture();
+        seed_adoptable_bat(&runner);
+        // External tool (not adoptable) + duplicate rc line that must stay untouched.
+        runner
+            .rule("lsd --version", 0, "lsd 1.1.5\n")
+            .rule("command -v lsd", 0, "/opt/lsd/lsd\n");
+        let bashrc = dir.path().join(".bashrc");
+        std::fs::write(&bashrc, "alias ls=lsd\n").unwrap();
+
+        // Without --fix: report only, no `fixes` key in JSON, nothing modified.
+        let (doc, code) = super::doctor_run(&sess, true, false, false, false)
+            .await
+            .unwrap();
+        assert_eq!(code, 0);
+        let v = serde_json::to_value(&doc).unwrap();
+        assert!(v.get("fixes").is_none(), "{v}");
+        assert!(
+            v["shell_integration"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["ok"] == false)
+        );
+        assert_eq!(
+            v["rc_duplicates"],
+            serde_json::json!(["~/.bashrc:1: alias ls=lsd"])
+        );
+        assert!(!sess.paths.state_file().exists());
+
+        // With --fix -y --json: writes envira's block + env files and records bat as managed.
+        let (doc, code) = super::doctor_run(&sess, true, true, true, false)
+            .await
+            .unwrap();
+        assert_eq!(code, 0);
+        let v = serde_json::to_value(&doc).unwrap();
+        let fixes = v["fixes"].as_array().expect("fixes array");
+        assert_eq!(fixes.len(), 2, "{fixes:?}");
+        assert_eq!(fixes[0]["kind"], "shell_env");
+        assert_eq!(fixes[0]["ok"], true);
+        assert!(!fixes[0]["changed"].as_array().unwrap().is_empty());
+        assert_eq!(fixes[1]["kind"], "adopt");
+        assert_eq!(fixes[1]["ok"], true);
+        assert_eq!(fixes[1]["changed"], serde_json::json!(["bat"]));
+
+        // Shell integration is in place and the user's duplicate line was preserved.
+        let bashrc_text = std::fs::read_to_string(&bashrc).unwrap();
+        assert!(bashrc_text.contains("# >>> envira >>>"), "{bashrc_text}");
+        assert!(bashrc_text.contains("alias ls=lsd"), "{bashrc_text}");
+        let zshrc_text = std::fs::read_to_string(dir.path().join(".zshrc")).unwrap();
+        assert!(zshrc_text.contains("# >>> envira >>>"), "{zshrc_text}");
+        for name in ["env.sh", "init.zsh", "init.bash"] {
+            assert!(sess.paths.config_dir.join(name).is_file(), "missing {name}");
+        }
+
+        // State records bat as managed and leaves external lsd alone.
+        let st = crate::state::State::load(&sess.paths).unwrap().unwrap();
+        assert!(st.is_managed("bat"));
+        assert!(!st.is_managed("lsd"));
+    }
+
+    #[tokio::test]
+    async fn doctor_fix_with_nothing_to_fix_exits_zero_without_yes() {
+        let (_dir, sess, _runner) = doctor_fixture();
+        crate::shellenv::install(
+            &sess.catalog,
+            &sess.facts,
+            &sess.paths,
+            &std::collections::BTreeSet::new(),
+        )
+        .unwrap();
+
+        // Text mode, no -y, no terminal: nothing to fix -> exit 0.
+        let (_doc, code) = super::doctor_run(&sess, false, true, false, false)
+            .await
+            .unwrap();
+        assert_eq!(code, 0);
+
+        // JSON mode, no -y: nothing to fix -> exit 0 with empty fixes list.
+        let (doc, code) = super::doctor_run(&sess, true, true, false, false)
+            .await
+            .unwrap();
+        assert_eq!(code, 0);
+        let v = serde_json::to_value(&doc).unwrap();
+        assert_eq!(v["fixes"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn doctor_fix_json_without_yes_fails_with_confirmation_required() {
+        let (dir, sess, runner) = doctor_fixture();
+        seed_adoptable_bat(&runner);
+        let bashrc = dir.path().join(".bashrc");
+        std::fs::write(&bashrc, "# existing\n").unwrap();
+
+        let err = match super::doctor_run(&sess, true, true, false, true).await {
+            Ok(_) => panic!("expected confirmation_required error"),
+            Err(e) => e,
+        };
+        assert_eq!(crate::json::code_of(&err), "confirmation_required");
+        // Nothing changed on disk.
+        assert_eq!(std::fs::read_to_string(&bashrc).unwrap(), "# existing\n");
+        assert!(!sess.paths.config_dir.join("env.sh").exists());
+        assert!(!sess.paths.state_file().exists());
+    }
+
+    #[tokio::test]
+    async fn doctor_fix_without_terminal_and_without_yes_fails_and_changes_nothing() {
+        let (dir, sess, runner) = doctor_fixture();
+        seed_adoptable_bat(&runner);
+        let bashrc = dir.path().join(".bashrc");
+        std::fs::write(&bashrc, "# existing\n").unwrap();
+
+        let err = match super::doctor_run(&sess, false, true, false, false).await {
+            Ok(_) => panic!("expected confirmation_required error"),
+            Err(e) => e,
+        };
+        assert_eq!(crate::json::code_of(&err), "confirmation_required");
+        assert!(format!("{err:#}").contains("-y"), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&bashrc).unwrap(), "# existing\n");
+        assert!(!sess.paths.config_dir.join("env.sh").exists());
+        assert!(!sess.paths.state_file().exists());
+    }
+
+    #[tokio::test]
+    async fn doctor_fix_repairs_missing_managed_env_files() {
+        let (_dir, sess, _runner) = doctor_fixture();
+        crate::shellenv::install(
+            &sess.catalog,
+            &sess.facts,
+            &sess.paths,
+            &std::collections::BTreeSet::new(),
+        )
+        .unwrap();
+        let env_sh = sess.paths.config_dir.join("env.sh");
+        std::fs::remove_file(&env_sh).unwrap();
+        assert!(!env_sh.exists());
+
+        let (doc, code) = super::doctor_run(&sess, true, true, true, false)
+            .await
+            .unwrap();
+        assert_eq!(code, 0);
+        let v = serde_json::to_value(&doc).unwrap();
+        let fixes = v["fixes"].as_array().unwrap();
+        assert_eq!(fixes.len(), 1, "{fixes:?}");
+        assert_eq!(fixes[0]["kind"], "shell_env");
+        assert_eq!(fixes[0]["ok"], true);
+        assert!(env_sh.is_file());
+    }
+
+    #[tokio::test]
+    async fn doctor_fix_returns_exit_one_when_a_fix_fails() {
+        let (dir, sess, runner) = doctor_fixture();
+        seed_adoptable_bat(&runner);
+        let bashrc = dir.path().join(".bashrc");
+        std::fs::write(&bashrc, "# existing\n").unwrap();
+
+        // Hold the run lock so adopt fails while shell_env still succeeds.
+        let _lock = crate::state::RunLock::acquire(&sess.paths, &sess.facts).unwrap();
+        let (doc, code) = super::doctor_run(&sess, true, true, true, false)
+            .await
+            .unwrap();
+        assert_eq!(code, 1);
+        let v = serde_json::to_value(&doc).unwrap();
+        let fixes = v["fixes"].as_array().unwrap();
+        assert_eq!(fixes.len(), 2, "{fixes:?}");
+        assert_eq!(fixes[0]["kind"], "shell_env");
+        assert_eq!(fixes[0]["ok"], true);
+        assert_eq!(fixes[1]["kind"], "adopt");
+        assert_eq!(fixes[1]["ok"], false);
+        assert!(
+            fixes[1]["error"]
+                .as_str()
+                .unwrap()
+                .contains("another envira run"),
+            "{fixes:?}"
+        );
+        assert!(
+            std::fs::read_to_string(&bashrc)
+                .unwrap()
+                .contains("# >>> envira >>>")
+        );
+        assert!(crate::state::State::load(&sess.paths).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn doctor_fix_returns_exit_one_when_shell_env_fails() {
+        let (_dir, sess, _runner) = doctor_fixture();
+        // A directory where env.sh belongs makes `shellenv::install` fail (even as root).
+        std::fs::create_dir_all(sess.paths.config_dir.join("env.sh")).unwrap();
+
+        let (doc, code) = super::doctor_run(&sess, true, true, true, false)
+            .await
+            .unwrap();
+        assert_eq!(code, 1);
+        let v = serde_json::to_value(&doc).unwrap();
+        let fixes = v["fixes"].as_array().unwrap();
+        assert_eq!(fixes.len(), 1, "{fixes:?}");
+        assert_eq!(fixes[0]["kind"], "shell_env");
+        assert_eq!(fixes[0]["ok"], false);
+        assert!(fixes[0]["error"].is_string(), "{fixes:?}");
+    }
+
+    #[tokio::test]
+    async fn doctor_fix_text_mode_with_yes_and_summary_wording() {
+        let (dir, sess, runner) = doctor_fixture();
+        seed_adoptable_bat(&runner);
+        runner
+            .rule("ncdu --version", 0, "ncdu 1.19\n")
+            .rule("command -v ncdu", 0, "/usr/bin/ncdu\n")
+            .rule("dpkg-query -W -f='${Version}\\n' ncdu", 0, "1.19-0.1\n");
+        // Pre-install shell files, then strip envira's block from ~/.zshrc only.
+        crate::shellenv::install(
+            &sess.catalog,
+            &sess.facts,
+            &sess.paths,
+            &std::collections::BTreeSet::new(),
+        )
+        .unwrap();
+        let zshrc = dir.path().join(".zshrc");
+        std::fs::write(&zshrc, "# plain\n").unwrap();
+
+        let state = sess.state().unwrap();
+        let snap = sess.snapshot(state.as_ref()).await;
+        let shell_integration = vec![
+            super::RcFile {
+                shell: "zsh",
+                rc: zshrc.display().to_string(),
+                ok: false,
+            },
+            super::RcFile {
+                shell: "bash",
+                rc: dir.path().join(".bashrc").display().to_string(),
+                ok: true,
+            },
+        ];
+        let planned = super::plan_fixes(&sess, &shell_integration, &snap);
+        assert_eq!(planned.len(), 2);
+        assert_eq!(
+            planned[0].summary,
+            "write envira's block into ~/.zshrc (envira env)"
+        );
+        assert!(
+            planned[1]
+                .summary
+                .starts_with("record 2 tools installed outside envira as managed: ")
+                && planned[1].summary.contains("bat")
+                && planned[1].summary.contains("ncdu")
+                && planned[1].summary.ends_with(" (envira adopt)"),
+            "{}",
+            planned[1].summary
+        );
+
+        // Text mode with -y repairs both and returns 0.
+        let (_doc, code) = super::doctor_run(&sess, false, true, true, false)
+            .await
+            .unwrap();
+        assert_eq!(code, 0);
+        assert!(
+            std::fs::read_to_string(&zshrc)
+                .unwrap()
+                .contains("# >>> envira >>>")
+        );
+        let st = crate::state::State::load(&sess.paths).unwrap().unwrap();
+        assert!(st.is_managed("bat") && st.is_managed("ncdu"));
     }
 }
