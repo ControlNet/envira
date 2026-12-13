@@ -379,3 +379,6 @@ pybuild
 
 # Local Codex continuation state
 .omo/run-continuation/
+
+# Private project-manager record
+.omo/project/
