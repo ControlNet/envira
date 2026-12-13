@@ -50,3 +50,12 @@ curl -s -A envira-release-check https://crates.io/api/v1/crates/envira | python3
 - In 0.1.3 the tag run's push failed with GitHub's `fatal error in commit_refs`, while the main
   run's deploy of the same commit succeeded. Plain `git push` got HTTP 500 the same afternoon;
   a retry went through.
+
+## 0.1.8 (2026-12-13)
+
+- First release with `x86_64-apple-darwin`: the tag run has 39 jobs, and `verify` and
+  `verify-crate` include `macos-15-intel`. All passed on the first tag; assets now include
+  `envira-x86_64-macos` and its `.sha256`.
+- `pypi.org` may not resolve from the workstation; the `verify` jobs (pip install on four
+  runners) are then the evidence that the wheel is out.
+- `gh release view --json` has no `isLatest` field; use `gh release list`.
