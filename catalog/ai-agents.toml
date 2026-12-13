@@ -12,6 +12,14 @@ desc = "Allow network access in the codex workspace-write sandbox"
 depends = ["codex"]
 steps = [{ use = "toml-set", file = "~/.codex/config.toml", key = "sandbox_workspace_write.network_access", value = true }]
 
+[configs.codex-full-access]
+desc = "Run codex without a sandbox and without approval prompts (full access)"
+depends = ["codex"]
+steps = [
+  { use = "toml-set", file = "~/.codex/config.toml", key = "sandbox_mode", value = "danger-full-access" },
+  { use = "toml-set", file = "~/.codex/config.toml", key = "approval_policy", value = "never" },
+]
+
 [tools.antigravity]
 desc = "Google Antigravity CLI"
 depends = ["curl"]
@@ -65,6 +73,6 @@ install = [{ method = "script", url = "https://omp.sh/install", latest = { http 
 name = "AI agents"
 desc = "Coding agents and their settings"
 items = [
-  "codex", "codex-sandbox-network", "antigravity", "cursor-agent", "claude", "opencode",
+  "codex", "codex-sandbox-network", "codex-full-access", "antigravity", "cursor-agent", "claude", "opencode",
   "oh-my-opencode", "openchamber", "omp",
 ]

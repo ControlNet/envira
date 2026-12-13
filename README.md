@@ -76,7 +76,7 @@ Bundles (`envira install <bundle>`):
 | `toolchains` | Rust, Go, Node.js, Python and JavaScript toolchains |
 | `terminal` | Daily terminal tools (bat, fzf, lazygit, ripgrep, yazi, zoxide, …) |
 | `editors` | Neovim, clipboard bridge and LaTeX language server |
-| `ai-agents` | Coding agents and their settings |
+| `ai-agents` | Coding agents and their settings (codex runs with full access, see below) |
 | `monitoring` | System, GPU and network monitors |
 | `containers` | Docker, its setup and container tools |
 | `data-science` | Miniconda, Jupyter and the Hugging Face CLI |
@@ -84,6 +84,11 @@ Bundles (`envira install <bundle>`):
 | `system` | Kernel and system settings |
 | `extras` | Older or redundant tools from the legacy scripts |
 
+- `ai-agents` sets codex to `sandbox_mode = "danger-full-access"` and
+  `approval_policy = "never"` (the `codex-full-access` config): codex runs every command as you,
+  with no sandbox and without asking. To keep codex's own sandbox, install `codex` on its own
+  instead of following the bundle. `envira config revert codex-full-access` puts back the values
+  you had, but while the machine follows `ai-agents`, the next `envira install` sets them again.
 - With sudo, packages go system-wide; without it, envira picks user-scope routes. When a plan
   needs sudo and sudo asks for a password, envira asks for it before the plan runs (in the TUI,
   a dialog over the plan), with **Use user mode** next to it: the plan made again without sudo.

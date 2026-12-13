@@ -27,7 +27,7 @@ items = [
   # editors
   "neovim", "lemonade", "texlab",
   # ai agents
-  "codex", "codex-sandbox-network", "antigravity", "cursor-agent", "claude", "opencode",
+  "codex", "codex-sandbox-network", "codex-full-access", "antigravity", "cursor-agent", "claude", "opencode",
   "oh-my-opencode", "openchamber", "omp",
   # monitoring
   "btop", "bottom", "nvitop", "nviwatch",
