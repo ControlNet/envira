@@ -5,11 +5,10 @@ edition = "2024"
 description = "Install, update and track a Linux and macOS toolset from a declarative TOML catalog"
 license = "AGPL-3.0-only"
 repository = "https://github.com/ControlNet/envira"
-homepage = "https://github.com/ControlNet/envira"
 readme = "README.md"
 keywords = ["dotfiles", "bootstrap", "installer", "tui", "dev-environment"]
 categories = ["command-line-utilities", "development-tools"]
-rust-version = "1.93"
+rust-version = "1.100"
 # What crates.io gets: the catalog is embedded at build time; verify.sh is read by a unit test.
 include = ["/src", "/catalog", "/verify.sh", "/README.md", "/LICENSE", "/Cargo.lock"]
 

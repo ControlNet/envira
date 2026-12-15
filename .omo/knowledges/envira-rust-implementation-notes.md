@@ -142,7 +142,7 @@ Lessons from building the Rust + ratatui rewrite. Design: `.omo/plans/envira-rew
   toolchain did not: libc's statvfs field types depend on the target and libc's build config.
 
 ## Release delivery (M5, 2026-10-30)
-- Static binaries: build inside `rust:1.93-alpine`, where musl is native. Install
+- Static binaries: build inside `rust:1.100-alpine`, where musl is native. Install
   `musl-dev cmake make perl gcc g++ python3`; aws-lc-sys (rustls' crypto) needs cmake and a C++
   compiler. With no cross toolchain, aarch64 builds on GitHub's free `ubuntu-24.04-arm` runners
   (public repos).

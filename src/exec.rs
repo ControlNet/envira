@@ -200,7 +200,7 @@ impl EventRx {
             let cost = line_cost(l);
             let _ = self
                 .queued
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |q| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |q| {
                     Some(q.saturating_sub(cost))
                 });
         }
