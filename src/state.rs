@@ -18,26 +18,34 @@ pub struct Paths {
 
 impl Paths {
     pub fn new(facts: &Facts) -> Paths {
+        let cwd = std::env::current_dir().ok();
+        Self::from_env(facts, cwd.as_deref(), |var| std::env::var_os(var))
+    }
+
+    fn from_env(
+        facts: &Facts,
+        cwd: Option<&Path>,
+        get: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> Paths {
+        let dir = |var: &str| get(var).filter(|v| !v.is_empty()).map(PathBuf::from);
         // XDG variables belong to the caller; when acting for SUDO_USER use that user's defaults.
         let xdg = |var: &str| {
             if facts.drop_to.is_none() {
-                std::env::var_os(var).map(PathBuf::from)
+                dir(var)
             } else {
                 None
             }
         };
-        let state_dir = std::env::var_os("ENVIRA_STATE_DIR")
-            .map(PathBuf::from)
+        let abs = |p: PathBuf| absolutize(p, cwd);
+        let state_dir = abs(dir("ENVIRA_STATE_DIR")
             .or_else(|| xdg("XDG_STATE_HOME").map(|p| p.join("envira")))
-            .unwrap_or_else(|| facts.home.join(".local/state/envira"));
-        let config_dir = std::env::var_os("ENVIRA_CONFIG_DIR")
-            .map(PathBuf::from)
+            .unwrap_or_else(|| facts.home.join(".local/state/envira")));
+        let config_dir = abs(dir("ENVIRA_CONFIG_DIR")
             .or_else(|| xdg("XDG_CONFIG_HOME").map(|p| p.join("envira")))
-            .unwrap_or_else(|| facts.home.join(".config/envira"));
-        let cache_dir = std::env::var_os("ENVIRA_CACHE_DIR")
-            .map(PathBuf::from)
+            .unwrap_or_else(|| facts.home.join(".config/envira")));
+        let cache_dir = abs(dir("ENVIRA_CACHE_DIR")
             .or_else(|| xdg("XDG_CACHE_HOME").map(|p| p.join("envira")))
-            .unwrap_or_else(|| facts.home.join(".cache/envira"));
+            .unwrap_or_else(|| facts.home.join(".cache/envira")));
         Paths {
             state_dir,
             config_dir,
@@ -57,6 +65,20 @@ impl Paths {
     pub fn overlay_dir(&self) -> PathBuf {
         self.config_dir.join("catalog.d")
     }
+}
+
+/// Resolves a relative path against the starting working directory once, without requiring it to
+/// exist or following symlinks, so child steps running in a temp dir and templates see the same
+/// directory.
+fn absolutize(path: PathBuf, cwd: Option<&Path>) -> PathBuf {
+    if path.is_absolute() {
+        return path;
+    }
+    let Some(base) = cwd else {
+        return path;
+    };
+    let joined = base.join(&path);
+    std::path::absolute(&joined).unwrap_or(joined)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -757,6 +779,51 @@ pub fn new_run_id(paths: &Paths) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relative_env_paths_are_resolved_against_starting_dir() {
+        let facts = Facts::sample(Path::new("/home/user"));
+        let cwd = Path::new("/work/project");
+        let get = |pairs: &[(&str, &str)]| {
+            let map: BTreeMap<String, std::ffi::OsString> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), std::ffi::OsString::from(v)))
+                .collect();
+            move |var: &str| map.get(var).cloned()
+        };
+
+        let p = Paths::from_env(
+            &facts,
+            Some(cwd),
+            get(&[
+                ("ENVIRA_STATE_DIR", "./state"),
+                ("ENVIRA_CONFIG_DIR", "cfg"),
+                ("ENVIRA_CACHE_DIR", "../cache"),
+            ]),
+        );
+        assert_eq!(p.state_dir, Path::new("/work/project/state"));
+        assert_eq!(p.config_dir, Path::new("/work/project/cfg"));
+        assert_eq!(p.cache_dir, Path::new("/work/project/../cache"));
+        assert!(p.state_dir.is_absolute());
+        assert!(p.config_dir.is_absolute());
+        assert!(p.cache_dir.is_absolute());
+
+        // Relative XDG_* variables are resolved too; empty ENVIRA_STATE_DIR falls through.
+        let p = Paths::from_env(
+            &facts,
+            Some(cwd),
+            get(&[("ENVIRA_STATE_DIR", ""), ("XDG_STATE_HOME", "./xdg")]),
+        );
+        assert_eq!(p.state_dir, Path::new("/work/project/xdg/envira"));
+
+        // Absolute paths stay as given.
+        let p = Paths::from_env(
+            &facts,
+            Some(cwd),
+            get(&[("ENVIRA_STATE_DIR", "/var/state")]),
+        );
+        assert_eq!(p.state_dir, Path::new("/var/state"));
+    }
 
     #[test]
     fn run_files_are_not_opened_through_what_is_already_there() {
