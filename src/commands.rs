@@ -1191,12 +1191,18 @@ pub async fn update(
         return Ok(if all_current { 0 } else { 1 });
     }
     if targets.is_empty() && skipped.is_empty() {
-        println!("Everything envira can update is up to date.");
-        let unknown = snap.count(|i| i.route.is_some() && i.latest.is_none());
+        let unknown = snap.count(|i| {
+            i.present
+                && i.route.is_some()
+                && (i.latest.is_none() || i.installed_version().is_none())
+        });
         if unknown > 0 {
+            println!("Nothing known to be outdated.");
             println!(
-                "({unknown} without a known latest version; `envira update <id>` runs their updater.)"
+                "({unknown} with an unknown installed or latest version; `envira update <id>` runs their updater.)"
             );
+        } else {
+            println!("Everything envira can update is up to date.");
         }
         return Ok(0);
     }
@@ -1224,7 +1230,7 @@ pub async fn update(
 #[derive(Serialize)]
 struct Outdated<'a> {
     outdated: Vec<OutdatedTool<'a>>,
-    /// Tools envira can update whose latest version is unknown, with why.
+    /// Tools envira can update whose installed or latest version is unknown, with why.
     unknown: Vec<UnknownLatest<'a>>,
     /// Tools envira does not update (installed some other way).
     external: Vec<&'a str>,
@@ -1265,10 +1271,15 @@ fn outdated<'a>(snap: &'a Snapshot, only: Option<&BTreeSet<String>>) -> Outdated
             })
             .collect(),
         unknown: tools()
-            .filter(|i| i.route.is_some() && i.latest.is_none())
+            .filter(|i| {
+                i.route.is_some() && (i.latest.is_none() || i.installed_version().is_none())
+            })
             .map(|i| UnknownLatest {
                 id: &i.id,
-                error: i.latest_error.as_deref(),
+                error: i.latest_error.as_deref().or_else(|| {
+                    (i.latest.is_some() && i.installed_version().is_none())
+                        .then_some("installed version unknown")
+                }),
             })
             .collect(),
         external: tools()
@@ -1303,7 +1314,7 @@ fn print_outdated(o: &Outdated) {
         })
         .collect();
     if !unknown.is_empty() {
-        println!("Latest version unknown: {}", unknown.join(", "));
+        println!("Version unknown: {}", unknown.join(", "));
     }
     if !o.external.is_empty() {
         println!(
@@ -3082,5 +3093,59 @@ items = ["outdated_a", "external_d"]
         let unknown_ids: Vec<&str> = o.unknown.iter().map(|t| t.id).collect();
         assert_eq!(unknown_ids, vec!["unknown_c"]);
         assert_eq!(o.external, vec!["external_d"]);
+    }
+
+    #[tokio::test]
+    async fn update_check_reports_unknown_installed_version_under_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let facts = crate::facts::Facts::sample(dir.path()).without_sudo();
+        let paths = scratch_paths(dir.path());
+        let src = crate::catalog::load::Source {
+            name: "test.toml".into(),
+            text: r#"
+schema = 1
+
+[tools.noversion]
+detect = { cmd = "command -v noversion" }
+install = [{ run = "install-noversion", latest = { http = "https://example.invalid/nv", json = "v" } }]
+"#
+            .into(),
+        };
+        let cat = crate::catalog::load::load(&[crate::catalog::load::Layer {
+            label: "test".into(),
+            sources: vec![src],
+        }])
+        .unwrap()
+        .catalog;
+        let mut st = crate::state::State::default();
+        st.tools.insert(
+            "noversion".into(),
+            crate::state::ToolRecord {
+                version: None,
+                ..tool_rec(true)
+            },
+        );
+        st.save(&paths, &facts).unwrap();
+        let runner = std::sync::Arc::new(crate::runner::fake::FakeRunner::default());
+        runner
+            .rule(
+                "command -v noversion",
+                0,
+                "/home/user/.local/bin/noversion\n",
+            )
+            .rule("https://example.invalid/nv", 0, r#"{"v":"2.0.0"}"#);
+        let sess = crate::app::Session::fake(cat, facts, paths, runner);
+
+        let (_st, snap, selected) =
+            super::update_prepare(&sess, &["noversion".into()], true, false)
+                .await
+                .unwrap();
+        let only: std::collections::BTreeSet<String> = selected.unwrap().into_iter().collect();
+        let o = super::outdated(&snap, Some(&only));
+        assert!(o.outdated.is_empty());
+        assert_eq!(o.unknown.len(), 1);
+        assert_eq!(o.unknown[0].id, "noversion");
+        assert_eq!(o.unknown[0].error, Some("installed version unknown"));
+        assert!(o.external.is_empty());
     }
 }
