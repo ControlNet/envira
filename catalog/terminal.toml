@@ -169,8 +169,8 @@ install = [
 [tools.gotify]
 desc = "Gotify push-notification CLI"
 detect = { cmd = "gotify version", version = 'Version:\s*(\S+)' }
-# `go install` names the binary after the module (`cli`); it is renamed.
-install = [{ run = 'go install github.com/gotify/cli@latest && mv "$(go env GOPATH)/bin/cli" "$(go env GOPATH)/bin/gotify"', depends = ["go"], portable = true, latest = { http = "https://proxy.golang.org/github.com/gotify/cli/@latest", json = "Version" } }]
+# `go install` names the binary after the module (`cli`); it is renamed in the dir Go wrote to.
+install = [{ run = 'go install github.com/gotify/cli@latest && d="$(go env GOBIN)" && d="${d:-$(go env GOPATH)/bin}" && mv "$d/cli" "$d/gotify"', depends = ["go"], portable = true, latest = { http = "https://proxy.golang.org/github.com/gotify/cli/@latest", json = "Version" } }]
 
 [tools.zoxide]
 desc = "Smarter cd"

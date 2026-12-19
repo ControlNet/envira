@@ -196,4 +196,90 @@ mod tests {
         );
         assert!(bin_dir.join("ncdu").is_file());
     }
+
+    #[test]
+    fn gotify_install_renames_binary_in_gobin_or_gopath() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let fakebin = dir.path().join("fakebin");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&fakebin).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+
+        // Stub `go` that installs into GOBIN when set, else GOPATH/bin.
+        write_exec(
+            &fakebin.join("go"),
+            concat!(
+                "#!/bin/sh\n",
+                "set -eu\n",
+                "case \"$1 ${2:-}\" in\n",
+                "  'env GOBIN') printf '%s\\n' \"${GOBIN:-}\" ;;\n",
+                "  'env GOPATH') printf '%s\\n' \"${GOPATH:-$HOME/go}\" ;;\n",
+                "  'install '*) d=\"${GOBIN:-${GOPATH:-$HOME/go}/bin}\"; mkdir -p \"$d\"; printf 'gotify-bin' > \"$d/cli\" ;;\n",
+                "  *) exit 1 ;;\n",
+                "esac\n",
+            ),
+        );
+
+        let cat = embedded();
+        let facts = Facts::sample(&home).without_sudo();
+        let present: BTreeSet<String> = ["go".into()].into();
+        let plan = Planner::new(&cat, &facts, &present).plan(&["gotify".into()], false);
+        assert_eq!(plan.units.len(), 1);
+        let cmd = plan.units[0].steps[0].cmd.as_deref().unwrap();
+        let path_env = format!("{}:/usr/bin:/bin", fakebin.display());
+
+        // Case 1: GOBIN is set; an unrelated GOPATH/bin/cli must not be touched.
+        let gobin = home.join(".local/bin");
+        let gopath = home.join("go");
+        std::fs::create_dir_all(gopath.join("bin")).unwrap();
+        std::fs::write(gopath.join("bin/cli"), "unrelated").unwrap();
+        let out = Command::new("bash")
+            .args(["-eo", "pipefail", "-c", cmd])
+            .current_dir(&work)
+            .env("HOME", &home)
+            .env("PATH", &path_env)
+            .env("GOBIN", &gobin)
+            .env("GOPATH", &gopath)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "gotify install with GOBIN failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(gobin.join("gotify")).unwrap(),
+            "gotify-bin"
+        );
+        assert!(!gobin.join("cli").exists());
+        assert_eq!(
+            std::fs::read_to_string(gopath.join("bin/cli")).unwrap(),
+            "unrelated"
+        );
+        assert!(!gopath.join("bin/gotify").exists());
+
+        // Case 2: GOBIN is unset; falls back to GOPATH/bin.
+        let gopath2 = home.join("custom-go");
+        let out = Command::new("bash")
+            .args(["-eo", "pipefail", "-c", cmd])
+            .current_dir(&work)
+            .env("HOME", &home)
+            .env("PATH", &path_env)
+            .env_remove("GOBIN")
+            .env("GOPATH", &gopath2)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "gotify install without GOBIN failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(gopath2.join("bin/gotify")).unwrap(),
+            "gotify-bin"
+        );
+        assert!(!gopath2.join("bin/cli").exists());
+    }
 }
