@@ -1,5 +1,6 @@
 import hashlib
 import http.server
+import json
 import os
 from pathlib import Path
 import platform
@@ -216,5 +217,49 @@ class TestEnviraSh(unittest.TestCase):
                     self.assertEqual(
                         res.returncode, 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
                     )
-                    self.assertIn(f"Downloading {asset}", res.stdout)
+                    self.assertEqual(res.stdout, "")
+                    self.assertIn(f"Downloading {asset}", res.stderr)
                     self.assertEqual((install_dir / "envira").read_bytes(), payload)
+
+    def test_bootstrap_messages_go_to_stderr_leaving_stdout_for_forwarded_command(self):
+        asset = current_asset()
+        with tempfile.TemporaryDirectory() as root_str:
+            root = Path(root_str)
+            tmpdir = root / "tmp"
+            tmpdir.mkdir()
+            install_dir = root / "bin"
+
+            payload = (
+                "#!/bin/sh\n"
+                'if [ "${1:-}" = "--version" ]; then\n'
+                '  echo "envira 9.9.9"\n'
+                "  exit 0\n"
+                "fi\n"
+                'printf \'{"args":["%s","%s"]}\\n\' "${1:-}" "${2:-}"\n'
+            ).encode()
+            sha = f"{hashlib.sha256(payload).hexdigest()}  {asset}\n".encode()
+
+            env = os.environ.copy()
+            env.pop("ENVIRA_NO_LAUNCH", None)
+            with StaticSite({asset: payload, f"{asset}.sha256": sha}) as base_url:
+                env.update(
+                    {
+                        "ENVIRA_BASE_URL": base_url,
+                        "ENVIRA_INSTALL_DIR": str(install_dir),
+                        "TMPDIR": str(tmpdir),
+                    }
+                )
+                res = subprocess.run(
+                    ["bash", str(ENVIRA_SH), "status", "--json"],
+                    input="",
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    timeout=30,
+                )
+
+            self.assertEqual(res.returncode, 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
+            self.assertEqual(json.loads(res.stdout), {"args": ["status", "--json"]})
+            self.assertIn(f"Downloading {asset}", res.stderr)
+            self.assertIn("installed to", res.stderr)
+            self.assertIn("Running: envira status --json", res.stderr)

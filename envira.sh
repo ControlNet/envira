@@ -15,7 +15,7 @@ BOLD="" RED="" GREEN="" CYAN="" RESET=""
 if [ -t 2 ]; then
   BOLD="\033[1m" RED="\033[31m" GREEN="\033[32m" CYAN="\033[36m" RESET="\033[0m"
 fi
-info() { printf "${CYAN}${BOLD}[envira]${RESET} %s\n" "$*"; }
+info() { printf "${CYAN}${BOLD}[envira]${RESET} %s\n" "$*" >&2; }
 fail() { printf "${RED}${BOLD}[envira]${RESET} %s\n" "$*" >&2; exit 1; }
 
 # The terminal, even when stdin is this script (`curl … | bash`); none in Docker builds or CI.
@@ -83,7 +83,7 @@ main() {
   version=$("$staged" --version) || fail "the downloaded envira does not run on this machine."
   mv -f "$staged" "$dir/envira" || fail "could not install $dir/envira"
   staged=""
-  printf "${GREEN}${BOLD}[envira]${RESET} %s installed to %s\n" "$version" "$dir/envira"
+  printf "${GREEN}${BOLD}[envira]${RESET} %s installed to %s\n" "$version" "$dir/envira" >&2
   # exec skips the EXIT trap.
   rm -rf "$tmp"
   trap - EXIT

@@ -215,9 +215,12 @@ pub fn this_install(facts: &Facts) -> Result<(PathBuf, Channel)> {
 
 /// Once the binary was replaced (by an update), Linux names the running one `<path> (deleted)`;
 /// the path itself still holds envira.
-fn live_path(exe: &Path) -> PathBuf {
-    let s = exe.to_string_lossy();
-    PathBuf::from(s.strip_suffix(" (deleted)").unwrap_or(&s))
+pub(crate) fn live_path(exe: &Path) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = exe.as_os_str().as_bytes();
+    PathBuf::from(std::ffi::OsStr::from_bytes(
+        bytes.strip_suffix(b" (deleted)").unwrap_or(bytes),
+    ))
 }
 
 /// The version in a `…/releases/tag/v1.2.3` redirect.

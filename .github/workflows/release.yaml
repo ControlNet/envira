@@ -130,7 +130,7 @@ jobs:
         run: cargo publish --locked
 
   release:
-    if: ${{ !cancelled() && !failure() && startsWith(github.ref, 'refs/tags/v') }}
+    if: ${{ !cancelled() && !failure() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
     needs: [rust, version, publish]
     runs-on: ubuntu-latest
     permissions:
@@ -189,7 +189,7 @@ jobs:
 
   # From crates.io: compiled from source, and through cargo binstall, which takes the release binary.
   verify-crate:
-    if: ${{ !cancelled() && !failure() && startsWith(github.ref, 'refs/tags/v') }}
+    if: ${{ !cancelled() && !failure() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
     needs: [crates, release]
     strategy:
       fail-fast: false

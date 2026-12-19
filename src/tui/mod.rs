@@ -433,16 +433,8 @@ async fn event_loop(term: &mut DefaultTerminal, mut sess: Session, theme: Theme)
                 } => {
                     save_bundle(&sess.paths, &sess.facts, &mut app, bundle, follow, seen);
                 }
-                Cmd::Adopt(records) => {
-                    // Not while a run goes on: it saves the tools it read when it started.
-                    let saved =
-                        state::RunLock::acquire(&sess.paths, &sess.facts).and_then(|_lock| {
-                            State::update(&sess.paths, &sess.facts, |st| st.tools.extend(records))
-                        });
-                    match saved {
-                        Ok(st) => app.state = Some(st),
-                        Err(e) => app.notify(format!("not adopted: {e:#}")),
-                    }
+                Cmd::Adopt { records, seen } => {
+                    save_adopt(&sess.paths, &sess.facts, &mut app, records, seen);
                 }
                 Cmd::WriteShellEnv(run_id) => {
                     let (tx, ctx) = (tx.clone(), sess.exec_ctx("env".into(), true));
@@ -670,6 +662,26 @@ fn save_bundle(
     }
 }
 
+fn save_adopt(
+    paths: &state::Paths,
+    facts: &crate::facts::Facts,
+    app: &mut App,
+    records: Vec<(String, crate::state::ToolRecord)>,
+    seen: std::collections::BTreeSet<String>,
+) {
+    // Not while a run goes on: it saves the tools it read when it started.
+    let saved = state::RunLock::acquire(paths, facts).and_then(|_lock| {
+        State::update(paths, facts, |st| {
+            st.tools.extend(records);
+            st.seen.extend(seen);
+        })
+    });
+    match saved {
+        Ok(st) => app.state = Some(st),
+        Err(e) => app.notify(format!("not adopted: {e:#}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -764,6 +776,54 @@ mod tests {
         }
         let disk = State::load(&paths).unwrap().unwrap();
         assert_eq!(disk.bundles, vec!["base", "ai-agents", "shell", "editors"]);
+    }
+
+    #[test]
+    fn first_run_adopt_keeps_the_catalog_seen_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = app::tests::app();
+        a.paths = state::Paths {
+            state_dir: dir.path().join("state"),
+            config_dir: dir.path().join("config"),
+            cache_dir: dir.path().join("cache"),
+        };
+        let (paths, facts) = (a.paths.clone(), a.facts.clone());
+
+        // First run with no state.toml on disk yet.
+        let mut snap = a.snap.clone().unwrap();
+        snap.first_run = true;
+        for i in &mut snap.items {
+            i.desired = false;
+        }
+        a.screen = app::Screen::Loading;
+        a.state = None;
+        a.selected.clear();
+        a.on_snapshot(snap, None);
+        assert!(State::load(&paths).unwrap().is_none());
+
+        a.focus = app::Focus::Items;
+        let target_idx = a
+            .rows()
+            .iter()
+            .position(|i| i.adoption().is_some())
+            .unwrap();
+        let target_id = a.rows()[target_idx].id.clone();
+        a.cursor = target_idx;
+        for cmd in a.on_key(key(KeyCode::Char('A'))) {
+            if let Cmd::Adopt { records, seen } = cmd {
+                save_adopt(&paths, &facts, &mut a, records, seen);
+            }
+        }
+
+        let disk = State::load(&paths).unwrap().unwrap();
+        assert!(disk.is_managed(&target_id));
+        for id in a.catalog.item_ids() {
+            assert!(
+                disk.seen.contains(&id),
+                "{id} missing from seen set after first-run adopt"
+            );
+        }
+        assert!(a.state.as_ref().unwrap().seen.contains("codex"));
     }
 
     #[tokio::test]

@@ -32,7 +32,7 @@ install = [
   { method = "pacman", package = "ncdu" },
   { method = "zypper", package = "ncdu" },
   # Static build (run_user.sh); the download site has no "latest" link, so the version is pinned.
-  { run = "curl -fsSL https://dev.yorhel.nl/download/ncdu-2.9.1-linux-{arch}.tar.gz | tar -xz -C {bin_dir}", when = ["os:linux"], depends = ["curl"] },
+  { run = "mkdir -p {bin_dir} && curl -fsSL https://dev.yorhel.nl/download/ncdu-2.9.1-linux-{arch}.tar.gz | tar -xz -C {bin_dir}", when = ["os:linux"], depends = ["curl"] },
 ]
 
 [tools.fzf]
@@ -62,7 +62,7 @@ shell = { alias = { zel = "zellij" } }
 [configs.zellij-config]
 desc = "zellij starts locked, Ctrl-b passes through to tmux (fix_zellij_kdl.py)"
 depends = ["zellij", "python3", "curl"]
-check = "grep -Eq '^[[:space:]]*default_mode[[:space:]]+\"locked\"' \"$HOME/.config/zellij/config.kdl\""
+check = "f=\"$HOME/.config/zellij/config.kdl\"; grep -Eq '^[[:space:]]*default_mode[[:space:]]+\"locked\"' \"$f\" && grep -Eq '^[[:space:]]*bind[[:space:]]+\"Ctrl b\"[[:space:]]*[{].*SwitchToMode[[:space:]]+\"Tmux\"' \"$f\" && grep -Eq '^[[:space:]]*bind[[:space:]]+\"Enter\"[[:space:]]+\"Esc\"[[:space:]]*[{].*SwitchToMode[[:space:]]+\"Locked\"' \"$f\""
 # The file is kept before the script edits it, and revert puts it back. An envira older than
 # 0.1.6 (no `fs keep`) edits it without a backup, as it did before.
 apply = "{ {envira} fs keep ~/.config/zellij/config.kdl || ! {envira} fs keep --help >/dev/null 2>&1; } && curl -fsSL https://raw.githubusercontent.com/ControlNet/envira/main/files/fix_zellij_kdl.py | python3"
@@ -169,8 +169,8 @@ install = [
 [tools.gotify]
 desc = "Gotify push-notification CLI"
 detect = { cmd = "gotify version", version = 'Version:\s*(\S+)' }
-# `go install` names the binary after the module (`cli`); it is renamed.
-install = [{ run = 'go install github.com/gotify/cli@latest && mv "$(go env GOPATH)/bin/cli" "$(go env GOPATH)/bin/gotify"', depends = ["go"], portable = true, latest = { http = "https://proxy.golang.org/github.com/gotify/cli/@latest", json = "Version" } }]
+# `go install` names the binary after the module (`cli`); it is renamed in the dir Go wrote to.
+install = [{ run = 'go install github.com/gotify/cli@latest && d="$(go env GOBIN)" && d="${d:-$(go env GOPATH)/bin}" && mv "$d/cli" "$d/gotify"', depends = ["go"], portable = true, latest = { http = "https://proxy.golang.org/github.com/gotify/cli/@latest", json = "Version" } }]
 
 [tools.zoxide]
 desc = "Smarter cd"
