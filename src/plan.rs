@@ -129,6 +129,18 @@ impl RetryTargets {
         self
     }
 
+    /// Drops revert targets that no longer have recorded changes (forgotten, or already
+    /// reverted since the failed run). Legacy records (`None`) are kept.
+    pub fn retain_reverts(mut self, changes: &BTreeMap<String, Option<Vec<String>>>) -> Self {
+        self.revert.retain(|id| match changes.get(id) {
+            Some(Some(keys)) => !keys.is_empty(),
+            Some(None) => true,
+            None => false,
+        });
+        self.revert_done.retain(|id, _| self.revert.contains(id));
+        self
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -634,7 +646,7 @@ pub struct Planner<'a> {
     present: &'a BTreeSet<String>,
     pub prefer_system: bool,
     /// Retrying reverts that stopped halfway, with the steps each got through (see
-    /// [`resume_revert`]); a config no longer (fully) applied is reverted too.
+    /// [`resume_revert`]).
     pub retrying: Option<BTreeMap<String, Vec<String>>>,
     /// Retrying installs that failed after some of their steps, with those steps: a tool that
     /// is present now gets the steps it did not get through (the system-wide copy of a portable
@@ -891,8 +903,10 @@ impl<'a> Planner<'a> {
         let mut seen = BTreeSet::new();
         for t in targets {
             if !self.cat.tools.contains_key(&t.id) {
-                plan.skipped
-                    .push((t.id.clone(), "only tools can be updated".into()));
+                if seen.insert(t.id.clone()) {
+                    plan.skipped
+                        .push((t.id.clone(), "only tools can be updated".into()));
+                }
                 continue;
             }
             visit(t, targets, self.cat, &mut order, &mut seen);
@@ -986,8 +1000,9 @@ impl<'a> Planner<'a> {
     /// Installs/applies `targets` and whatever they need, dependencies first.
     pub fn plan(&mut self, targets: &[String], force: bool) -> Plan {
         let mut plan = Plan::default();
+        let mut seen = BTreeSet::new();
         for t in targets {
-            if plan.units.iter().any(|u| u.id == *t) {
+            if !seen.insert(t.as_str()) || plan.units.iter().any(|u| u.id == *t) {
                 continue;
             }
             if self.present.contains(t) && !force {
@@ -1076,7 +1091,11 @@ impl<'a> Planner<'a> {
     /// Reverts configs (tool uninstall is out of scope).
     pub fn revert(&mut self, ids: &[String]) -> Plan {
         let mut plan = Plan::default();
+        let mut seen = BTreeSet::new();
         for id in ids {
+            if !seen.insert(id.as_str()) {
+                continue;
+            }
             let Some(cf) = self.cat.configs.get(id) else {
                 plan.skipped
                     .push((id.clone(), "only configs can be reverted".into()));
@@ -1088,9 +1107,9 @@ impl<'a> Planner<'a> {
                 Some(None) => true,
                 None => false,
             };
-            // Only what envira changed is undone: a config it never applied here, or found in
-            // place (a theme file, a group the user was in), is the user's.
-            if !left && self.retrying.is_none() {
+            // Only what envira changed is undone: a config it never applied here, was forgotten, or
+            // found in place (a theme file, a group the user was in) is the user's, also on retry.
+            if !left {
                 let why = match self.present.contains(id) {
                     true => "envira did not change it (it was in place already)",
                     false => "not applied",
@@ -1132,7 +1151,8 @@ impl<'a> Planner<'a> {
                 // Only the steps envira changed: one that was in place is not envira's to undo.
                 .filter(|s| match changed {
                     Some(Some(keys)) => keys.contains(&s.key),
-                    _ => true,
+                    Some(None) => true,
+                    None => false,
                 })
                 .collect();
             if stale > 0 {
@@ -1675,13 +1695,14 @@ mod tests {
                 "only configs can be reverted".to_string()
             )]
         );
-        // A revert that stopped halfway leaves the config not (fully) applied: only a retry
-        // reverts it again.
+        // A revert that stopped halfway leaves the config not (fully) applied: a retry resumes
+        // it while the record is still there.
         let none = set(&[]);
         let plan = Planner::new(&c, &f, &none).revert(&["yazi-theme".into()]);
         assert!(plan.units.is_empty());
         let mut p = Planner::new(&c, &f, &none);
         p.retrying = Some(BTreeMap::new());
+        p.changes.insert("yazi-theme".into(), None);
         let plan = p.revert(&["yazi-theme".into()]);
         assert_eq!(plan.units.len(), 1);
         // Nothing recorded: the first step runs as it is, the next one if still in place.
@@ -1935,6 +1956,116 @@ mod tests {
         let plan = revert(&[], Some(vec!["gone".into()]));
         assert_eq!(plan.units[0].steps.len(), 1);
         assert_eq!(plan.units[0].steps[0].key, STALE_KEY);
+    }
+
+    #[test]
+    fn retry_skips_forgotten_config_but_keeps_legacy_record() {
+        let (c, f) = (cat(), Facts::sample(Path::new("/home/user")));
+        let id = "ienv".to_string();
+        let present = set(&[id.as_str()]);
+
+        // Forgotten (no record in state), even with a user replacement file in place: retry
+        // must not schedule any revert step.
+        let mut p = Planner::new(&c, &f, &present);
+        p.retrying = Some(BTreeMap::new());
+        let plan = p.revert(std::slice::from_ref(&id));
+        assert!(plan.units.is_empty(), "{:?}", plan.units);
+        assert_eq!(plan.skipped.len(), 1);
+
+        // Already reverted (empty changed list): retry schedules nothing.
+        let mut p = Planner::new(&c, &f, &present);
+        p.retrying = Some(BTreeMap::new());
+        p.changes.insert(id.clone(), Some(vec![]));
+        let plan = p.revert(std::slice::from_ref(&id));
+        assert!(plan.units.is_empty(), "{:?}", plan.units);
+
+        // Legacy applied record (`changed = None`): still reverts in full on retry.
+        let none = set(&[]);
+        let mut p = Planner::new(&c, &f, &none);
+        p.retrying = Some(BTreeMap::new());
+        p.changes.insert("yazi-theme".into(), None);
+        let plan = p.revert(&["yazi-theme".into()]);
+        assert_eq!(plan.units.len(), 1);
+        assert_eq!(plan.units[0].steps.len(), 2);
+        assert!(plan.units[0].steps[0].only_if.is_none());
+        assert!(plan.units[0].steps[1].only_if.is_some());
+
+        // Modern record with one remaining key: retry reverts only that key.
+        let k = plan.units[0].steps[1].key.clone();
+        let mut p = Planner::new(&c, &f, &none);
+        p.retrying = Some(BTreeMap::new());
+        p.changes.insert("yazi-theme".into(), Some(vec![k.clone()]));
+        let plan = p.revert(&["yazi-theme".into()]);
+        assert_eq!(plan.units.len(), 1);
+        assert_eq!(plan.units[0].steps.len(), 1);
+        assert_eq!(plan.units[0].steps[0].key, k);
+
+        // RetryTargets::retain_reverts drops forgotten and empty records while keeping legacy
+        // (`None`) and non-empty modern records, pruning `revert_done` to match.
+        let changes = BTreeMap::from([
+            ("legacy".to_string(), None),
+            ("modern".to_string(), Some(vec!["k1".to_string()])),
+            ("empty".to_string(), Some(vec![])),
+        ]);
+        let mut t = RetryTargets::new([
+            ("forgotten", "revert"),
+            ("empty", "revert"),
+            ("legacy", "revert"),
+            ("modern", "revert"),
+            ("bat", "install"),
+        ]);
+        for id in ["forgotten", "empty", "legacy", "modern"] {
+            t.revert_done.insert(id.into(), vec!["done".into()]);
+        }
+        let t = t.retain_reverts(&changes);
+        assert_eq!(t.revert, ["legacy", "modern"]);
+        assert_eq!(t.install, ["bat"]);
+        assert_eq!(
+            t.revert_done.keys().cloned().collect::<Vec<_>>(),
+            vec!["legacy", "modern"]
+        );
+    }
+
+    #[test]
+    fn revert_plan_and_update_deduplicate_repeated_targets_in_input_order() {
+        let (c, f) = (cat(), Facts::sample(Path::new("/home/user")));
+        let present = set(&["git-settings", "yazi-theme", "bat", "curl"]);
+        let mut p = Planner::new(&c, &f, &present);
+        p.changes.insert("git-settings".into(), None);
+        p.changes.insert("yazi-theme".into(), None);
+        let plan = p.revert(&[
+            "git-settings".into(),
+            "yazi-theme".into(),
+            "git-settings".into(),
+            "bat".into(),
+            "bat".into(),
+        ]);
+        assert_eq!(ids(&plan), vec!["git-settings", "yazi-theme"]);
+        assert_eq!(
+            plan.skipped,
+            vec![("bat".into(), "only configs can be reverted".into())]
+        );
+
+        // Install/apply dedupes both units and skipped entries in input order.
+        let plan = Planner::new(&c, &f, &present).plan(
+            &["herdr".into(), "herdr".into(), "bat".into(), "bat".into()],
+            false,
+        );
+        assert_eq!(ids(&plan), vec!["herdr"]);
+        assert_eq!(plan.skipped, vec![("bat".into(), "already present".into())]);
+
+        // Update dedupes both tool units and non-tool skipped entries.
+        let plan = Planner::new(&c, &f, &present).update(&[
+            target("bat", entry_of(&c, "bat", "apt"), "apt", Scope::System),
+            target("bat", entry_of(&c, "bat", "apt"), "apt", Scope::System),
+            target("git-settings", 0, "config", Scope::User),
+            target("git-settings", 0, "config", Scope::User),
+        ]);
+        assert_eq!(ids(&plan), vec!["bat"]);
+        assert_eq!(
+            plan.skipped,
+            vec![("git-settings".into(), "only tools can be updated".into())]
+        );
     }
 
     #[test]

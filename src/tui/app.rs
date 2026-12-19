@@ -1602,11 +1602,17 @@ impl App {
     /// a closed terminal or a stop).
     /// What `t` would retry of run `id`.
     fn retry_targets(&self, id: &str, rec: &RunRecord) -> crate::plan::RetryTargets {
+        let changes = self
+            .state
+            .as_ref()
+            .map(State::config_changes)
+            .unwrap_or_default();
         crate::plan::RetryTargets::new(
             rec.unfinished_units()
                 .map(|u| (u.id.as_str(), u.action.as_str())),
         )
         .progress(&rec.units, Some(&self.paths.run_dir(id)))
+        .retain_reverts(&changes)
     }
 
     pub fn load_last_run(&mut self) {
@@ -2318,6 +2324,17 @@ pub mod tests {
         };
         // An interrupted revert of a config: `t` reverts it again, not apply it.
         let id = "npm-prefix".to_string();
+        a.state.as_mut().unwrap().configs.insert(
+            id.clone(),
+            crate::state::ConfigRecord {
+                applied: true,
+                changed: None,
+                applied_at: Some("t".into()),
+                last_result: crate::state::LastResult::Ok,
+                last_error: None,
+                last_run: None,
+            },
+        );
         let plan = a.make_revert(std::slice::from_ref(&id), Some(&BTreeMap::new()));
         assert_eq!(plan.units.len(), 1, "{:?}", plan.skipped);
         let rec = RunRecord::planned(&plan, "20261029-140500", "config revert");
@@ -2329,6 +2346,11 @@ pub mod tests {
         let (plan, _) = a.plan.as_ref().unwrap();
         assert_eq!(plan.units[0].id, id);
         assert_eq!(plan.units[0].action, crate::plan::Action::Revert);
+
+        // Once the config record is dropped (forgotten), `load_last_run` no longer offers it.
+        a.state.as_mut().unwrap().configs.remove(&id);
+        a.load_last_run();
+        assert!(a.last_run.is_none());
     }
 
     #[test]
