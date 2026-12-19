@@ -48,6 +48,8 @@ pub struct Session {
     pub user_facts: Arc<Facts>,
     /// Plans are made in user mode: chosen when sudo asked for a password.
     user_mode: AtomicBool,
+    /// Do not contact the network when loading or reloading the catalog.
+    offline: bool,
 }
 
 /// The facts `--scope` asks for: `user` plans without sudo (user mode); `system` takes sudo
@@ -67,11 +69,11 @@ pub fn scoped(facts: Facts, scope: Option<ScopeArg>, has_sudo: bool) -> Facts {
 }
 
 impl Session {
-    pub fn open(global: &Global) -> Result<Session> {
+    pub fn open(global: &Global, offline: bool) -> Result<Session> {
         let mut facts = scoped(Facts::probe(), global.scope, crate::facts::which("sudo"));
         let paths = Paths::new(&facts);
         facts.state_dir = Some(paths.state_dir.clone());
-        let loaded = load_valid(global, &paths, &facts)?;
+        let loaded = load_valid(global, &paths, &facts, offline)?;
         let budget = Arc::new(Budget::for_scans(paths.state_dir.join("probes.toml")));
         let runner = real_runner(&loaded.catalog, &facts, &paths, &budget);
         Ok(Session {
@@ -84,6 +86,7 @@ impl Session {
             runner,
             budget,
             user_mode: AtomicBool::new(false),
+            offline,
         })
     }
 
@@ -112,6 +115,7 @@ impl Session {
             budget,
             user_facts,
             user_mode: AtomicBool::new(false),
+            offline: false,
         }
     }
 
@@ -132,7 +136,7 @@ impl Session {
     /// Re-reads every catalog layer (TUI `r`). Commands get the PATH of the new catalog (its
     /// tools' bin dirs); a run going on keeps the runner it started with.
     pub fn reload(&mut self) -> Result<()> {
-        let loaded = load_valid(&self.global, &self.paths, &self.facts)?;
+        let loaded = load_valid(&self.global, &self.paths, &self.facts, self.offline)?;
         self.runner = real_runner(&loaded.catalog, &self.facts, &self.paths, &self.budget);
         self.catalog = Arc::new(loaded.catalog.clone());
         self.loaded = loaded;
@@ -294,11 +298,14 @@ pub fn catalog_options(global: &Global, paths: &Paths, facts: &Facts) -> Catalog
                 owner: facts.drop_to.as_ref().map(|_| (facts.uid, facts.gid)),
             }
         }),
+        offline: false,
     }
 }
 
-fn load_valid(global: &Global, paths: &Paths, facts: &Facts) -> Result<Loaded> {
-    let loaded = catalog::load_catalog(&catalog_options(global, paths, facts))?;
+fn load_valid(global: &Global, paths: &Paths, facts: &Facts, offline: bool) -> Result<Loaded> {
+    let mut opts = catalog_options(global, paths, facts);
+    opts.offline = offline;
+    let loaded = catalog::load_catalog(&opts)?;
     let report = validate::validate(&loaded);
     if !report.is_ok() {
         bail!(

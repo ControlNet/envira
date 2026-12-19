@@ -73,6 +73,25 @@ fn reads_only(c: &Option<Command>) -> bool {
     )
 }
 
+/// Commands that must not contact the network (`update --offline`).
+fn is_offline(c: &Option<Command>) -> bool {
+    matches!(c, Some(Command::Update { offline: true, .. }))
+}
+
+/// Commands that end by mentioning a newer envira (on a terminal; see `selfupdate::notice`).
+fn should_notice(c: &Option<Command>) -> bool {
+    matches!(
+        c,
+        Some(
+            Command::Status { .. }
+                | Command::Install { .. }
+                | Command::Update { offline: false, .. }
+                | Command::Retry { .. }
+                | Command::Adopt { .. }
+        )
+    ) && !c.as_ref().is_some_and(Command::json)
+}
+
 fn run(cli: Cli) -> anyhow::Result<i32> {
     // Commands called from templates run without a catalog or async runtime.
     match &cli.command {
@@ -113,17 +132,8 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         }
         _ => {}
     }
-    // Commands that end by mentioning a newer envira (on a terminal; see selfupdate::notice).
-    let notice = matches!(
-        cli.command,
-        Some(
-            Command::Status { .. }
-                | Command::Install { .. }
-                | Command::Update { .. }
-                | Command::Retry { .. }
-                | Command::Adopt { .. }
-        )
-    ) && !cli.command.as_ref().is_some_and(Command::json);
+    let offline = is_offline(&cli.command);
+    let notice = should_notice(&cli.command);
     // The work is waiting on processes and sockets: a few workers do, where one per core made
     // ~60 threads (and a 4 GB VIRT from their malloc arenas) on big machines.
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get().min(4));
@@ -132,7 +142,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         .enable_all()
         .build()?;
     let code = rt.block_on(async {
-        let sess = app::Session::open(&cli.global)?;
+        let sess = app::Session::open(&cli.global, offline)?;
         let (paths, facts, budget) = (sess.paths.clone(), sess.facts.clone(), sess.budget.clone());
         let code = match cli.command {
             None if std::io::IsTerminal::is_terminal(&std::io::stdout()) => tui::run(sess).await,
@@ -229,5 +239,21 @@ mod tests {
         let fix = Cli::try_parse_from(["envira", "doctor", "--fix", "-y", "--json"]).unwrap();
         assert!(!reads_only(&fix.command));
         assert!(fix.command.as_ref().is_some_and(Command::json));
+    }
+
+    #[test]
+    fn offline_update_disables_release_notice() {
+        let off = Cli::try_parse_from(["envira", "update", "--offline"]).unwrap();
+        assert!(is_offline(&off.command));
+        assert!(!should_notice(&off.command));
+        let off_check = Cli::try_parse_from(["envira", "update", "--offline", "--check"]).unwrap();
+        assert!(is_offline(&off_check.command));
+        assert!(!should_notice(&off_check.command));
+        let online = Cli::try_parse_from(["envira", "update", "--check"]).unwrap();
+        assert!(!is_offline(&online.command));
+        assert!(should_notice(&online.command));
+        let online_json = Cli::try_parse_from(["envira", "update", "--check", "--json"]).unwrap();
+        assert!(!is_offline(&online_json.command));
+        assert!(!should_notice(&online_json.command));
     }
 }
