@@ -1075,30 +1075,38 @@ fn update_state(state: &mut State, unit: &Unit, outcome: &Outcome, trail: &Trail
     match unit.kind {
         Kind::Tool => {
             let prev = state.tools.get(&unit.id).cloned();
-            let installed_at = if ok {
-                Some(state::now_rfc3339())
-            } else {
-                prev.as_ref().and_then(|p| p.installed_at.clone())
-            };
-            state.tools.insert(
-                unit.id.clone(),
+            let rec = if ok {
                 ToolRecord {
                     method: Some(unit.via.clone()),
-                    entry: match ok {
-                        true if !unit.entry.is_empty() => Some(unit.entry.clone()),
-                        _ => prev.as_ref().and_then(|p| p.entry.clone()),
-                    },
+                    entry: (!unit.entry.is_empty())
+                        .then(|| unit.entry.clone())
+                        .or_else(|| prev.as_ref().and_then(|p| p.entry.clone())),
                     scope: Some(unit.scope),
                     version: match outcome {
                         Outcome::Ok { version } => version.clone(),
                         _ => prev.as_ref().and_then(|p| p.version.clone()),
                     },
-                    installed_at,
+                    installed_at: Some(state::now_rfc3339()),
                     last_result: result,
                     last_error: error,
                     last_run: Some(run_id.into()),
-                },
-            );
+                }
+            } else {
+                // Keep the last successful installation's route and version; only record the
+                // failed attempt's result, error and run.
+                let prev = prev.filter(|p| p.installed_at.is_some());
+                ToolRecord {
+                    method: prev.as_ref().and_then(|p| p.method.clone()),
+                    entry: prev.as_ref().and_then(|p| p.entry.clone()),
+                    scope: prev.as_ref().and_then(|p| p.scope),
+                    version: prev.as_ref().and_then(|p| p.version.clone()),
+                    installed_at: prev.and_then(|p| p.installed_at),
+                    last_result: result,
+                    last_error: error,
+                    last_run: Some(run_id.into()),
+                }
+            };
+            state.tools.insert(unit.id.clone(), rec);
         }
         Kind::Config => {
             let prev = state.configs.get(&unit.id).cloned();
@@ -2079,6 +2087,123 @@ mod tests {
         );
         assert_eq!(rec(&st).changed, None);
         assert_eq!(st.config_changes()["cfg"], None);
+    }
+
+    #[test]
+    fn failed_install_keeps_route_of_working_installation() {
+        let cat = crate::catalog::load::load(&[crate::catalog::load::embedded_layer()])
+            .unwrap()
+            .catalog;
+        let facts = Facts::sample(std::path::Path::new("/home/user"));
+        let apt_entry = cat.tools["bat"]
+            .install
+            .iter()
+            .find(|e| e.method.as_deref() == Some("apt"))
+            .unwrap();
+        let release_entry = cat.tools["bat"]
+            .install
+            .iter()
+            .find(|e| e.method.as_deref() == Some("github-release"))
+            .unwrap();
+        let apt_key = crate::plan::entry_key(apt_entry);
+        let release_key = crate::plan::entry_key(release_entry);
+
+        let mut st = State::default();
+        st.tools.insert(
+            "bat".into(),
+            ToolRecord {
+                method: Some("apt".into()),
+                entry: Some(apt_key.clone()),
+                scope: Some(Scope::System),
+                version: Some("0.24.0".into()),
+                installed_at: Some("2026-12-01T00:00:00Z".into()),
+                last_result: LastResult::Ok,
+                last_error: None,
+                last_run: Some("r1".into()),
+            },
+        );
+
+        let user_release = Unit {
+            kind: Kind::Tool,
+            action: Action::Install,
+            via: "github-release".into(),
+            entry: release_key.clone(),
+            scope: Scope::User,
+            ..unit("bat", "", &[])
+        };
+        update_state(
+            &mut st,
+            &user_release,
+            &Outcome::Failed("download failed".into()),
+            &Trail::default(),
+            "r2",
+        );
+
+        let rec = &st.tools["bat"];
+        assert_eq!(rec.method.as_deref(), Some("apt"));
+        assert_eq!(rec.scope, Some(Scope::System));
+        assert_eq!(rec.entry.as_deref(), Some(apt_key.as_str()));
+        assert_eq!(rec.version.as_deref(), Some("0.24.0"));
+        assert_eq!(rec.installed_at.as_deref(), Some("2026-12-01T00:00:00Z"));
+        assert_eq!(rec.last_result, LastResult::Failed);
+        assert_eq!(rec.last_error.as_deref(), Some("download failed"));
+        assert_eq!(rec.last_run.as_deref(), Some("r2"));
+
+        // Future route lookup still targets the working system apt installation.
+        let route = crate::plan::route_for(
+            &cat,
+            &facts,
+            "bat",
+            rec.method.as_deref().unwrap(),
+            rec.entry.as_deref(),
+            rec.scope,
+            true,
+        )
+        .unwrap();
+        assert_eq!((route.via.as_str(), route.scope), ("apt", Scope::System));
+
+        // A first-time failed install records the failure without claiming a route.
+        let first_fail = Unit {
+            kind: Kind::Tool,
+            action: Action::Install,
+            via: "github-release".into(),
+            entry: "k".into(),
+            scope: Scope::User,
+            ..unit("fd", "", &[])
+        };
+        update_state(
+            &mut st,
+            &first_fail,
+            &Outcome::Failed("network".into()),
+            &Trail::default(),
+            "r2",
+        );
+        let fd = &st.tools["fd"];
+        assert_eq!(fd.method, None);
+        assert_eq!(fd.entry, None);
+        assert_eq!(fd.scope, None);
+        assert_eq!(fd.installed_at, None);
+        assert_eq!(fd.last_result, LastResult::Failed);
+        assert_eq!(fd.last_error.as_deref(), Some("network"));
+
+        // A subsequent successful user install updates the route cleanly.
+        update_state(
+            &mut st,
+            &user_release,
+            &Outcome::Ok {
+                version: Some("0.25.0".into()),
+            },
+            &Trail::default(),
+            "r3",
+        );
+        let rec = &st.tools["bat"];
+        assert_eq!(rec.method.as_deref(), Some("github-release"));
+        assert_eq!(rec.scope, Some(Scope::User));
+        assert_eq!(rec.entry.as_deref(), Some(release_key.as_str()));
+        assert_eq!(rec.version.as_deref(), Some("0.25.0"));
+        assert_eq!(rec.last_result, LastResult::Ok);
+        assert_eq!(rec.last_error, None);
+        assert_eq!(rec.last_run.as_deref(), Some("r3"));
     }
 
     #[tokio::test]
