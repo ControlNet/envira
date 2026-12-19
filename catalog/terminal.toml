@@ -32,7 +32,7 @@ install = [
   { method = "pacman", package = "ncdu" },
   { method = "zypper", package = "ncdu" },
   # Static build (run_user.sh); the download site has no "latest" link, so the version is pinned.
-  { run = "curl -fsSL https://dev.yorhel.nl/download/ncdu-2.9.1-linux-{arch}.tar.gz | tar -xz -C {bin_dir}", when = ["os:linux"], depends = ["curl"] },
+  { run = "mkdir -p {bin_dir} && curl -fsSL https://dev.yorhel.nl/download/ncdu-2.9.1-linux-{arch}.tar.gz | tar -xz -C {bin_dir}", when = ["os:linux"], depends = ["curl"] },
 ]
 
 [tools.fzf]

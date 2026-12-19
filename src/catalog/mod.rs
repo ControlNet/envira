@@ -123,3 +123,77 @@ impl Catalog {
             .unwrap_or(id)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    use crate::facts::Facts;
+    use crate::plan::Planner;
+
+    fn embedded() -> Catalog {
+        load::load(&[load::embedded_layer()]).unwrap().catalog
+    }
+
+    fn write_exec(path: &std::path::Path, body: &str) {
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn ncdu_user_install_creates_missing_bin_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let fakebin = dir.path().join("fakebin");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&fakebin).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+
+        // Build a small tar.gz archive containing a dummy `ncdu` executable.
+        let archive = dir.path().join("ncdu.tar.gz");
+        {
+            let f = std::fs::File::create(&archive).unwrap();
+            let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut tar = tar::Builder::new(enc);
+            let data = b"#!/bin/sh\necho ncdu 2.9.1\n";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            tar.append_data(&mut header, "ncdu", &data[..]).unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        write_exec(
+            &fakebin.join("curl"),
+            &format!("#!/bin/sh\ncat '{}'\n", archive.display()),
+        );
+
+        let cat = embedded();
+        let facts = Facts::sample(&home).without_sudo();
+        let present: BTreeSet<String> = ["curl".into()].into();
+        let plan = Planner::new(&cat, &facts, &present).plan(&["ncdu".into()], false);
+        assert_eq!(plan.units.len(), 1);
+        let cmd = plan.units[0].steps[0].cmd.as_deref().unwrap();
+
+        let bin_dir = home.join(".local/bin");
+        assert!(!bin_dir.exists());
+        let out = Command::new("bash")
+            .args(["-eo", "pipefail", "-c", cmd])
+            .current_dir(&work)
+            .env("HOME", &home)
+            .env("PATH", format!("{}:/usr/bin:/bin", fakebin.display()))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "ncdu install failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(bin_dir.join("ncdu").is_file());
+    }
+}
