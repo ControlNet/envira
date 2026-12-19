@@ -1903,16 +1903,31 @@ mod tests {
             units: vec![unit],
             skipped: vec![],
         });
-        // 1. Failing mktemp -d (missing TMPDIR) must abort the unit and leave caller files and
-        //    any pre-existing ENVIRA_TMP untouched.
-        let st = std::process::Command::new("bash")
-            .arg("-c")
-            .arg(&script)
-            .current_dir(d.path())
-            .env("TMPDIR", d.path().join("missing"))
-            .env("ENVIRA_TMP", &precious)
-            .status()
-            .unwrap();
+        // A fake `mktemp` first on PATH makes it fail (macOS's falls back to /tmp when TMPDIR is
+        // missing), then return a directory that does not exist.
+        let fake_bin = d.path().join("bin");
+        std::fs::create_dir(&fake_bin).unwrap();
+        let fake_mktemp = fake_bin.join("mktemp");
+        let path = format!(
+            "{}:{}",
+            fake_bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let run = |body: &str| {
+            std::fs::write(&fake_mktemp, format!("#!/usr/bin/env bash\n{body}\n")).unwrap();
+            std::fs::set_permissions(&fake_mktemp, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::process::Command::new("bash")
+                .arg("-c")
+                .arg(&script)
+                .current_dir(d.path())
+                .env("PATH", &path)
+                .env("ENVIRA_TMP", &precious)
+                .status()
+                .unwrap()
+        };
+        // 1. Failing mktemp -d must abort the unit and leave caller files and any pre-existing
+        //    ENVIRA_TMP untouched.
+        let st = run("exit 1");
         assert!(
             !st.success(),
             "script should fail when mktemp fails:\n{script}"
@@ -1922,32 +1937,11 @@ mod tests {
             precious.is_dir(),
             "trap must not remove pre-existing ENVIRA_TMP"
         );
-
         // 2. Failing cd after mktemp must abort the unit and leave caller files untouched.
-        let fake_bin = d.path().join("bin");
-        std::fs::create_dir(&fake_bin).unwrap();
-        let fake_mktemp = fake_bin.join("mktemp");
-        std::fs::write(
-            &fake_mktemp,
-            format!(
-                "#!/usr/bin/env bash\necho '{}'\n",
-                d.path().join("no-such-dir").display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake_mktemp, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = format!(
-            "{}:{}",
-            fake_bin.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let st = std::process::Command::new("bash")
-            .arg("-c")
-            .arg(&script)
-            .current_dir(d.path())
-            .env("PATH", path)
-            .status()
-            .unwrap();
+        let st = run(&format!(
+            "echo '{}'",
+            d.path().join("no-such-dir").display()
+        ));
         assert!(!st.success(), "script should fail when cd fails:\n{script}");
         assert_eq!(std::fs::read_to_string(&caller_file).unwrap(), "original");
     }
