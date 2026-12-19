@@ -51,13 +51,17 @@ pub fn emit(v: &Value) {
     let _ = writeln!(std::io::stdout(), "{v}");
 }
 
-/// Writes a document to stdout, pretty-printed. Unlike a run's events, a document that could not
-/// be written fails the command: it is all the command does.
-pub fn print<T: Serialize + ?Sized>(v: &T) -> anyhow::Result<()> {
-    let mut out = std::io::stdout().lock();
+/// Writes a document to `out`, pretty-printed.
+pub fn write_pretty<T: Serialize + ?Sized>(out: &mut impl Write, v: &T) -> anyhow::Result<()> {
     writeln!(out, "{}", serde_json::to_string_pretty(v)?)
         .and_then(|_| out.flush())
         .map_err(|e| anyhow::anyhow!("writing the output: {e}"))
+}
+
+/// Writes a document to stdout, pretty-printed. Unlike a run's events, a document that could not
+/// be written fails the command: it is all the command does.
+pub fn print<T: Serialize + ?Sized>(v: &T) -> anyhow::Result<()> {
+    write_pretty(&mut std::io::stdout().lock(), v)
 }
 
 pub fn plan(plan: &Plan, facts: &Facts) -> Value {

@@ -35,6 +35,16 @@ pub fn fmt_duration(d: Duration) -> String {
 // ------------------------------------------------------------------------------------------------
 
 pub async fn status(sess: &Session, json: bool, latest: bool, refresh: bool) -> Result<i32> {
+    status_with(sess, json, latest, refresh, crate::json::print).await
+}
+
+async fn status_with(
+    sess: &Session,
+    json: bool,
+    latest: bool,
+    refresh: bool,
+    write_json: impl FnOnce(&[ItemStatus]) -> Result<()>,
+) -> Result<i32> {
     let state = sess.state()?;
     let mut snap = sess.snapshot(state.as_ref()).await;
     let fetch = match (latest, refresh) {
@@ -44,7 +54,7 @@ pub async fn status(sess: &Session, json: bool, latest: bool, refresh: bool) -> 
     };
     sess.apply_latest(&mut snap, fetch).await;
     if json {
-        println!("{}", serde_json::to_string_pretty(&snap.items)?);
+        write_json(&snap.items)?;
         return Ok(0);
     }
     println!(
@@ -2920,5 +2930,29 @@ items = ["alpha"]
             ),
             "{text}"
         );
+    }
+
+    #[tokio::test]
+    async fn status_json_returns_error_when_write_fails() {
+        struct Full;
+        impl std::io::Write for Full {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from_raw_os_error(libc::ENOSPC))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let facts = crate::facts::Facts::sample(dir.path()).without_sudo();
+        let paths = scratch_paths(dir.path());
+        let runner = std::sync::Arc::new(crate::runner::fake::FakeRunner::default());
+        let sess = crate::app::Session::fake(test_catalog(), facts, paths, runner);
+        let err = super::status_with(&sess, true, false, false, |items| {
+            crate::json::write_pretty(&mut Full, items)
+        })
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("writing the output"), "{err:#}");
     }
 }
