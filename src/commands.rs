@@ -1597,20 +1597,28 @@ pub async fn env_cmd(sess: &Session, json: bool) -> Result<i32> {
 }
 
 pub fn print_plan(plan: &Plan, sess: &Session) {
+    print!("{}", format_plan(plan, &sess.facts));
+}
+
+fn format_plan(plan: &Plan, facts: &crate::facts::Facts) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
     if plan.units.is_empty() {
-        println!("Nothing to do.");
+        let _ = writeln!(out, "Nothing to do.");
     } else {
-        println!(
+        let _ = writeln!(
+            out,
             "Plan ({} steps{}):",
             plan.units.len(),
-            if plan.needs_sudo(&sess.facts) {
+            if plan.needs_sudo(facts) {
                 ", needs sudo"
             } else {
                 ""
             }
         );
         for (n, u) in plan.units.iter().enumerate() {
-            println!(
+            let _ = writeln!(
+                out,
                 "  {:>2}. {:<8} {:<24} via {:<15} {:<7} {}",
                 n + 1,
                 u.action.as_str(),
@@ -1620,26 +1628,40 @@ pub fn print_plan(plan: &Plan, sess: &Session) {
                 u.reason
             );
             if let Some(n) = &u.notes {
-                println!("        notes {n}");
+                let _ = writeln!(out, "        notes {n}");
             }
             for s in &u.steps {
                 match &s.cmd {
-                    Some(c) => println!("        $ {}", c.lines().next().unwrap_or("")),
-                    None => println!("        · {} (manual)", s.label),
+                    Some(c) => {
+                        let mut lines = c.lines();
+                        let _ = writeln!(out, "        $ {}", lines.next().unwrap_or(""));
+                        for line in lines {
+                            if line.is_empty() {
+                                let _ = writeln!(out);
+                            } else {
+                                let _ = writeln!(out, "          {line}");
+                            }
+                        }
+                    }
+                    None => {
+                        let _ = writeln!(out, "        · {} (manual)", s.label);
+                    }
                 }
             }
         }
     }
     for (id, why) in &plan.skipped {
-        println!("  skip {id}: {why}");
+        let _ = writeln!(out, "  skip {id}: {why}");
     }
-    for (dir, free) in plan.low_space(&sess.facts) {
-        println!(
+    for (dir, free) in plan.low_space(facts) {
+        let _ = writeln!(
+            out,
             "warning: only {} free on {}; installs may fail with \"No space left on device\"",
             crate::plan::fmt_bytes(free),
             dir.display()
         );
     }
+    out
 }
 
 /// The last `n` lines of a unit log, without its `#` header and trailer.
@@ -2860,5 +2882,43 @@ items = ["alpha"]
         );
         let st = crate::state::State::load(&sess.paths).unwrap().unwrap();
         assert!(st.is_managed("bat") && st.is_managed("ncdu"));
+    }
+
+    #[test]
+    fn text_plan_prints_all_lines_of_multiline_commands() {
+        let facts = crate::facts::Facts::sample(std::path::Path::new("/home/user")).without_sudo();
+        let plan = crate::plan::Plan {
+            units: vec![crate::plan::Unit {
+                id: "review-preview".into(),
+                kind: crate::plan::Kind::Tool,
+                action: crate::plan::Action::Install,
+                via: "run".into(),
+                scope: crate::state::Scope::User,
+                steps: vec![crate::plan::UnitStep {
+                    label: "install".into(),
+                    cmd: Some(
+                        "mkdir -p ~/.local/bin\ninstall -m 755 ~/build/review-preview ~/.local/bin/\n\necho done"
+                            .into(),
+                    ),
+                    ..Default::default()
+                }],
+                verify: vec![],
+                deps: vec![],
+                reason: "requested".into(),
+                expect: None,
+                notes: None,
+                resumed: vec![],
+                route: String::new(),
+                entry: String::new(),
+            }],
+            skipped: vec![],
+        };
+        let text = super::format_plan(&plan, &facts);
+        assert!(
+            text.contains(
+                "        $ mkdir -p ~/.local/bin\n          install -m 755 ~/build/review-preview ~/.local/bin/\n\n          echo done\n"
+            ),
+            "{text}"
+        );
     }
 }
