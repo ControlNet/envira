@@ -132,7 +132,8 @@ mod tests {
     use std::process::Command;
 
     use crate::facts::Facts;
-    use crate::plan::Planner;
+    use crate::plan::{Planner, config_steps};
+    use crate::state::Scope;
 
     fn embedded() -> Catalog {
         load::load(&[load::embedded_layer()]).unwrap().catalog
@@ -281,5 +282,70 @@ mod tests {
             "gotify-bin"
         );
         assert!(!gopath2.join("bin/cli").exists());
+    }
+
+    #[test]
+    fn zellij_config_check_requires_keybinds_from_fixer() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cfg = home.join(".config/zellij/config.kdl");
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+
+        let cat = embedded();
+        let facts = Facts::sample(&home).without_sudo();
+        let steps = config_steps(&cat, &facts, "zellij-config", Scope::User).unwrap();
+        let check = steps[0].check.as_deref().unwrap();
+
+        let passes = |content: &str| {
+            std::fs::write(&cfg, content).unwrap();
+            Command::new("bash")
+                .args(["-eo", "pipefail", "-c", check])
+                .env("HOME", &home)
+                .status()
+                .unwrap()
+                .success()
+        };
+
+        // Only default_mode without bindings must not pass.
+        assert!(!passes("default_mode \"locked\"\n"));
+
+        // Stock keybinds with default_mode uncommented still return to Normal, not Locked.
+        assert!(!passes(concat!(
+            "default_mode \"locked\"\n",
+            "keybinds {\n",
+            "    shared_except \"normal\" \"locked\" {\n",
+            "        bind \"Enter\" \"Esc\" { SwitchToMode \"Normal\"; }\n",
+            "    }\n",
+            "    shared_except \"tmux\" \"locked\" {\n",
+            "        bind \"Ctrl b\" { SwitchToMode \"Tmux\"; }\n",
+            "    }\n",
+            "}\n",
+        )));
+
+        // Missing Ctrl-b -> Tmux binding must not pass.
+        assert!(!passes(concat!(
+            "default_mode \"locked\"\n",
+            "keybinds {\n",
+            "    shared_except \"normal\" \"locked\" {\n",
+            "        bind \"Enter\" \"Esc\" { SwitchToMode \"Locked\"; }\n",
+            "    }\n",
+            "}\n",
+        )));
+
+        // Output produced by fix_zellij_kdl.py passes.
+        assert!(passes(concat!(
+            "default_mode \"locked\"\n",
+            "keybinds {\n",
+            "    locked {\n",
+            "        bind \"Ctrl b\" { SwitchToMode \"Tmux\"; }\n",
+            "    }\n",
+            "    tmux {\n",
+            "        bind \"Ctrl b\" { Write 2; SwitchToMode \"Locked\"; }\n",
+            "    }\n",
+            "    shared_except \"normal\" \"locked\" {\n",
+            "        bind \"Enter\" \"Esc\" { SwitchToMode \"Locked\"; }\n",
+            "    }\n",
+            "}\n",
+        )));
     }
 }

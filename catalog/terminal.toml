@@ -62,7 +62,7 @@ shell = { alias = { zel = "zellij" } }
 [configs.zellij-config]
 desc = "zellij starts locked, Ctrl-b passes through to tmux (fix_zellij_kdl.py)"
 depends = ["zellij", "python3", "curl"]
-check = "grep -Eq '^[[:space:]]*default_mode[[:space:]]+\"locked\"' \"$HOME/.config/zellij/config.kdl\""
+check = "f=\"$HOME/.config/zellij/config.kdl\"; grep -Eq '^[[:space:]]*default_mode[[:space:]]+\"locked\"' \"$f\" && grep -Eq '^[[:space:]]*bind[[:space:]]+\"Ctrl b\"[[:space:]]*[{].*SwitchToMode[[:space:]]+\"Tmux\"' \"$f\" && grep -Eq '^[[:space:]]*bind[[:space:]]+\"Enter\"[[:space:]]+\"Esc\"[[:space:]]*[{].*SwitchToMode[[:space:]]+\"Locked\"' \"$f\""
 # The file is kept before the script edits it, and revert puts it back. An envira older than
 # 0.1.6 (no `fs keep`) edits it without a backup, as it did before.
 apply = "{ {envira} fs keep ~/.config/zellij/config.kdl || ! {envira} fs keep --help >/dev/null 2>&1; } && curl -fsSL https://raw.githubusercontent.com/ControlNet/envira/main/files/fix_zellij_kdl.py | python3"
