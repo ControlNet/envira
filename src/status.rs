@@ -121,6 +121,11 @@ pub struct ItemStatus {
 }
 
 impl ItemStatus {
+    /// Installed version compared against `latest`: method query first, else detection output.
+    pub fn installed_version(&self) -> Option<&str> {
+        self.method_version.as_deref().or(self.version.as_deref())
+    }
+
     /// Whether the latest version known is newer than the one installed.
     pub fn behind(&self) -> bool {
         let Some(latest) = &self.latest else {
@@ -181,17 +186,18 @@ impl ItemStatus {
                     .unwrap_or_default()
             ));
         };
-        let current = i
-            .method_version
-            .as_deref()
-            .or(i.version.as_deref())
-            .unwrap_or("?");
-        let reason = match (&i.latest, i.label) {
-            (Some(l), Label::Outdated) => format!("{current} → {l}"),
-            (Some(l), _) if explicit => return Err(format!("up to date ({current}, latest {l})")),
-            (Some(_), _) => return Err("up to date".into()),
-            (None, _) if explicit => format!("{current} → latest (unknown)"),
-            (None, _) => return Err("latest version unknown".into()),
+        let installed = i.installed_version();
+        let current = installed.unwrap_or("?");
+        let reason = match (&i.latest, installed, i.label) {
+            (Some(l), _, Label::Outdated) => format!("{current} → {l}"),
+            (Some(l), None, _) if explicit => format!("? → {l} (installed version unknown)"),
+            (Some(_), None, _) => return Err("installed version unknown".into()),
+            (Some(l), Some(v), _) if explicit => {
+                return Err(format!("up to date ({v}, latest {l})"));
+            }
+            (Some(_), Some(_), _) => return Err("up to date".into()),
+            (None, _, _) if explicit => format!("{current} → latest (unknown)"),
+            (None, _, _) => return Err("latest version unknown".into()),
         };
         Ok(UpdateTarget {
             id: i.id.clone(),
@@ -1147,5 +1153,59 @@ mod tests {
         let usr_bin = mac_dirs.iter().position(|d| *d == "/usr/local/bin");
         let usr_sbin = mac_dirs.iter().position(|d| *d == "/usr/local/sbin");
         assert!(opt_bin < usr_bin && usr_bin < usr_sbin, "{mac_dirs:?}");
+    }
+
+    #[tokio::test]
+    async fn unknown_installed_version_is_not_reported_as_up_to_date() {
+        let c = cat();
+        let f = Facts::sample(Path::new("/home/user")).without_sudo();
+        let r = FakeRunner::default();
+        // OpenChamber detects via `command -v openchamber` and prints no version.
+        r.rule(
+            "command -v openchamber",
+            0,
+            "/home/user/.local/bin/openchamber\n",
+        );
+        let mut st = State::default();
+        st.tools.insert(
+            "openchamber".into(),
+            ToolRecord {
+                entry: None,
+                method: Some("run".into()),
+                scope: Some(Scope::User),
+                version: None,
+                installed_at: Some("2026-12-01T12:00:00Z".into()),
+                last_result: LastResult::Ok,
+                last_error: None,
+                last_run: None,
+            },
+        );
+        let mut snap = snapshot(&c, &f, Some(&st), &r, false).await;
+        snap.apply_latest(&BTreeMap::from([(
+            "openchamber".to_string(),
+            Latest::Version("2.0.0".into()),
+        )]));
+        let oc = snap.get("openchamber").unwrap();
+        assert_eq!(oc.version, None);
+        assert_eq!(oc.method_version, None);
+        assert_eq!(oc.latest.as_deref(), Some("2.0.0"));
+        // Automatic update skips it (not known to be outdated).
+        assert!(!snap.outdated().contains(&"openchamber".to_string()));
+        let auto_err = oc.update_target(false).unwrap_err();
+        assert!(
+            !auto_err.contains("up to date"),
+            "must not claim up to date: {auto_err}"
+        );
+        // Explicit `update openchamber` runs the update.
+        let target = oc
+            .update_target(true)
+            .expect("explicit update should run when installed version is unknown");
+        assert_eq!(target.id, "openchamber");
+        assert_eq!(target.expect.as_deref(), Some("2.0.0"));
+        assert!(
+            !target.reason.contains("up to date"),
+            "unexpected reason: {}",
+            target.reason
+        );
     }
 }

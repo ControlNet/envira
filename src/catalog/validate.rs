@@ -82,6 +82,12 @@ pub fn validate(loaded: &Loaded) -> Report {
     check_configs(&mut c, cat, &ids);
 
     for (id, b) in &cat.bundles {
+        if cat.tools.contains_key(id) {
+            c.err("bundles", id, "id is also used by a tool");
+        }
+        if cat.configs.contains_key(id) {
+            c.err("bundles", id, "id is also used by a config");
+        }
         for item in &b.items {
             if !ids.contains(item.as_str()) {
                 c.err("bundles", id, format!("unknown item {item:?}"));
@@ -758,5 +764,40 @@ mod tests {
             r.errors
         );
         assert!(has(&r.errors, "unknown bundle \"zz\""), "{:?}", r.errors);
+    }
+
+    #[test]
+    fn bundle_id_cannot_collide_with_tool_or_config() {
+        let r = check(concat!(
+            "[tools.a]\ninstall=[{run=\"true\"}]\n",
+            "[configs.c]\ncheck=\"true\"\napply=\"true\"\nrevert=\"true\"\n",
+            "[bundles.a]\nitems=[\"c\"]\n",
+            "[bundles.c]\nitems=[\"a\"]\n",
+        ));
+        assert!(
+            has(&r.errors, "bundles.a") && has(&r.errors, "used by a tool"),
+            "{:?}",
+            r.errors
+        );
+        assert!(
+            has(&r.errors, "bundles.c") && has(&r.errors, "used by a config"),
+            "{:?}",
+            r.errors
+        );
+
+        // Local overlay introducing a bundle with the same id as a built-in config.
+        let overlay = Layer {
+            label: "overlay".into(),
+            sources: vec![Source {
+                name: "local.toml".into(),
+                text: "[bundles.git-settings]\nitems = [\"tmux-colors\"]\n".into(),
+            }],
+        };
+        let r = validate(&load(&[embedded_layer(), overlay]).unwrap());
+        assert!(
+            has(&r.errors, "bundles.git-settings") && has(&r.errors, "used by a config"),
+            "{:?}",
+            r.errors
+        );
     }
 }

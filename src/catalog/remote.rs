@@ -114,6 +114,11 @@ fn layer(r: &Remote, text: &str, how: &str) -> Layer {
     }
 }
 
+/// The cached remote catalog, if present and usable, without contacting the server.
+pub fn cached_layer(r: &Remote) -> (Option<Layer>, Option<String>) {
+    from_cache(r, "offline, cached")
+}
+
 /// The cache as the base layer, if it exists and this envira can use it (an older envira may
 /// find a newer catalog it cannot read).
 fn from_cache(r: &Remote, how: &str) -> (Option<Layer>, Option<String>) {
@@ -363,5 +368,89 @@ mod tests {
         });
         assert!(l.is_none());
         assert!(w.unwrap().contains("not used"));
+    }
+
+    #[test]
+    fn offline_load_uses_cached_catalog_else_embedded_without_http() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (hits_t, stop_t) = (hits.clone(), stop.clone());
+        let server = std::thread::spawn(move || {
+            while !stop_t.load(Ordering::Relaxed) {
+                if let Ok((_stream, _)) = listener.accept() {
+                    hits_t.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = remote(dir.path());
+        r.url = format!("http://{addr}/catalog.toml");
+        let opts = crate::catalog::CatalogOptions {
+            explicit: vec![],
+            overlay: None,
+            remote: Some(r.clone()),
+            offline: true,
+        };
+
+        // 1. Missing cache: falls back to embedded catalog with zero HTTP requests.
+        let loaded = crate::catalog::load_catalog(&opts).unwrap();
+        assert!(
+            loaded.layers[0].starts_with("embedded"),
+            "{:?}",
+            loaded.layers
+        );
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+
+        // 2. Stale cache (older than TTL): uses cached catalog with zero HTTP requests.
+        let cached_text = format!(
+            "{}\n[tools.offline-cached-marker]\ndesc = \"cached\"\ninstall = [{{ run = \"true\" }}]\n",
+            bundle()
+        );
+        write_cache(&r.cache, &cached_text, Some("\"v1\""), None).unwrap();
+        age(&r.cache, TTL * 2);
+        let loaded = crate::catalog::load_catalog(&opts).unwrap();
+        assert!(
+            loaded.layers[0].ends_with("(offline, cached)"),
+            "{:?}",
+            loaded.layers
+        );
+        assert!(loaded.catalog.tools.contains_key("offline-cached-marker"));
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+
+        // 3. Unusable cached catalog: falls back to embedded with warning, zero HTTP requests.
+        let newer = bundle().replace("min_envira = \"0.1.0\"\n", "min_envira = \"999.0.0\"\n");
+        write_cache(&r.cache, &newer, None, None).unwrap();
+        let loaded = crate::catalog::load_catalog(&opts).unwrap();
+        assert!(
+            loaded.layers[0].starts_with("embedded"),
+            "{:?}",
+            loaded.layers
+        );
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.contains("using the embedded catalog")),
+            "{:?}",
+            loaded.warnings
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "offline load made an HTTP request"
+        );
     }
 }

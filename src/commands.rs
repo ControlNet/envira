@@ -35,6 +35,16 @@ pub fn fmt_duration(d: Duration) -> String {
 // ------------------------------------------------------------------------------------------------
 
 pub async fn status(sess: &Session, json: bool, latest: bool, refresh: bool) -> Result<i32> {
+    status_with(sess, json, latest, refresh, crate::json::print).await
+}
+
+async fn status_with(
+    sess: &Session,
+    json: bool,
+    latest: bool,
+    refresh: bool,
+    write_json: impl FnOnce(&[ItemStatus]) -> Result<()>,
+) -> Result<i32> {
     let state = sess.state()?;
     let mut snap = sess.snapshot(state.as_ref()).await;
     let fetch = match (latest, refresh) {
@@ -44,7 +54,7 @@ pub async fn status(sess: &Session, json: bool, latest: bool, refresh: bool) -> 
     };
     sess.apply_latest(&mut snap, fetch).await;
     if json {
-        println!("{}", serde_json::to_string_pretty(&snap.items)?);
+        write_json(&snap.items)?;
         return Ok(0);
     }
     println!(
@@ -268,7 +278,7 @@ async fn doctor_run<'a>(
     d.rc_duplicates = shellenv::rc_duplicates(&sess.catalog, f, &snap.present());
     if !json && !d.rc_duplicates.is_empty() {
         println!(
-            "rc lines that duplicate the managed environment (safe to remove once `envira env` ran):"
+            "rc lines that overlap the managed environment (safe to remove if `envira env` covers them):"
         );
         for l in &d.rc_duplicates {
             println!("  {l}");
@@ -1116,14 +1126,15 @@ pub async fn install(sess: &Session, items: &[String], force: bool, opts: &RunOp
     run_plan(sess, &build, state, "install", opts).await
 }
 
-pub async fn update(
+async fn update_prepare(
     sess: &Session,
     items: &[String],
-    check: bool,
     refresh: bool,
     offline: bool,
-    opts: &RunOpts,
-) -> Result<i32> {
+) -> Result<(Option<State>, Snapshot, Option<Vec<String>>)> {
+    let selected = (!items.is_empty())
+        .then(|| sess.expand_targets(items))
+        .transpose()?;
     let state = sess.state()?;
     let mut snap = sess.snapshot(state.as_ref()).await;
     let fetch = if offline {
@@ -1133,13 +1144,32 @@ pub async fn update(
     } else {
         Fetch::IfStale
     };
-    sess.apply_latest(&mut snap, fetch).await;
-    let explicit = !items.is_empty();
-    let ids = if explicit {
-        sess.expand_targets(items)?
-    } else {
-        snap.outdated()
-    };
+    let only: Option<BTreeSet<String>> = selected.as_ref().map(|v| v.iter().cloned().collect());
+    sess.apply_latest_for(&mut snap, only.as_ref(), fetch).await;
+    Ok((state, snap, selected))
+}
+
+pub async fn update(
+    sess: &Session,
+    items: &[String],
+    check: bool,
+    refresh: bool,
+    offline: bool,
+    opts: &RunOpts,
+) -> Result<i32> {
+    let (state, snap, selected) = update_prepare(sess, items, refresh, offline).await?;
+    if check {
+        let only: Option<BTreeSet<String>> = selected.map(|v| v.into_iter().collect());
+        let o = outdated(&snap, only.as_ref());
+        if opts.json {
+            crate::json::print(&o)?;
+        } else {
+            print_outdated(&o);
+        }
+        return Ok(0);
+    }
+    let explicit = selected.is_some();
+    let ids = selected.unwrap_or_else(|| snap.outdated());
     let mut targets = Vec::new();
     let mut skipped = Vec::new();
     for id in &ids {
@@ -1149,15 +1179,6 @@ pub async fn update(
             Err(why) if explicit => skipped.push((id.clone(), why)),
             Err(_) => {}
         }
-    }
-    if check {
-        let o = outdated(&snap);
-        if opts.json {
-            crate::json::print(&o)?;
-        } else {
-            print_outdated(&o);
-        }
-        return Ok(0);
     }
     if opts.json && targets.is_empty() {
         // Nothing to run: the plan says what was left out and why.
@@ -1170,12 +1191,18 @@ pub async fn update(
         return Ok(if all_current { 0 } else { 1 });
     }
     if targets.is_empty() && skipped.is_empty() {
-        println!("Everything envira can update is up to date.");
-        let unknown = snap.count(|i| i.route.is_some() && i.latest.is_none());
+        let unknown = snap.count(|i| {
+            i.present
+                && i.route.is_some()
+                && (i.latest.is_none() || i.installed_version().is_none())
+        });
         if unknown > 0 {
+            println!("Nothing known to be outdated.");
             println!(
-                "({unknown} without a known latest version; `envira update <id>` runs their updater.)"
+                "({unknown} with an unknown installed or latest version; `envira update <id>` runs their updater.)"
             );
+        } else {
+            println!("Everything envira can update is up to date.");
         }
         return Ok(0);
     }
@@ -1203,7 +1230,7 @@ pub async fn update(
 #[derive(Serialize)]
 struct Outdated<'a> {
     outdated: Vec<OutdatedTool<'a>>,
-    /// Tools envira can update whose latest version is unknown, with why.
+    /// Tools envira can update whose installed or latest version is unknown, with why.
     unknown: Vec<UnknownLatest<'a>>,
     /// Tools envira does not update (installed some other way).
     external: Vec<&'a str>,
@@ -1224,11 +1251,13 @@ struct UnknownLatest<'a> {
     error: Option<&'a str>,
 }
 
-fn outdated(snap: &Snapshot) -> Outdated<'_> {
+fn outdated<'a>(snap: &'a Snapshot, only: Option<&BTreeSet<String>>) -> Outdated<'a> {
     let tools = || {
-        snap.items
-            .iter()
-            .filter(|i| i.present && i.kind == crate::plan::Kind::Tool)
+        snap.items.iter().filter(|i| {
+            i.present
+                && i.kind == crate::plan::Kind::Tool
+                && only.is_none_or(|set| set.contains(&i.id))
+        })
     };
     Outdated {
         outdated: tools()
@@ -1242,10 +1271,15 @@ fn outdated(snap: &Snapshot) -> Outdated<'_> {
             })
             .collect(),
         unknown: tools()
-            .filter(|i| i.route.is_some() && i.latest.is_none())
+            .filter(|i| {
+                i.route.is_some() && (i.latest.is_none() || i.installed_version().is_none())
+            })
             .map(|i| UnknownLatest {
                 id: &i.id,
-                error: i.latest_error.as_deref(),
+                error: i.latest_error.as_deref().or_else(|| {
+                    (i.latest.is_some() && i.installed_version().is_none())
+                        .then_some("installed version unknown")
+                }),
             })
             .collect(),
         external: tools()
@@ -1280,7 +1314,7 @@ fn print_outdated(o: &Outdated) {
         })
         .collect();
     if !unknown.is_empty() {
-        println!("Latest version unknown: {}", unknown.join(", "));
+        println!("Version unknown: {}", unknown.join(", "));
     }
     if !o.external.is_empty() {
         println!(
@@ -1596,20 +1630,28 @@ pub async fn env_cmd(sess: &Session, json: bool) -> Result<i32> {
 }
 
 pub fn print_plan(plan: &Plan, sess: &Session) {
+    print!("{}", format_plan(plan, &sess.facts));
+}
+
+fn format_plan(plan: &Plan, facts: &crate::facts::Facts) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
     if plan.units.is_empty() {
-        println!("Nothing to do.");
+        let _ = writeln!(out, "Nothing to do.");
     } else {
-        println!(
+        let _ = writeln!(
+            out,
             "Plan ({} steps{}):",
             plan.units.len(),
-            if plan.needs_sudo(&sess.facts) {
+            if plan.needs_sudo(facts) {
                 ", needs sudo"
             } else {
                 ""
             }
         );
         for (n, u) in plan.units.iter().enumerate() {
-            println!(
+            let _ = writeln!(
+                out,
                 "  {:>2}. {:<8} {:<24} via {:<15} {:<7} {}",
                 n + 1,
                 u.action.as_str(),
@@ -1619,26 +1661,40 @@ pub fn print_plan(plan: &Plan, sess: &Session) {
                 u.reason
             );
             if let Some(n) = &u.notes {
-                println!("        notes {n}");
+                let _ = writeln!(out, "        notes {n}");
             }
             for s in &u.steps {
                 match &s.cmd {
-                    Some(c) => println!("        $ {}", c.lines().next().unwrap_or("")),
-                    None => println!("        · {} (manual)", s.label),
+                    Some(c) => {
+                        let mut lines = c.lines();
+                        let _ = writeln!(out, "        $ {}", lines.next().unwrap_or(""));
+                        for line in lines {
+                            if line.is_empty() {
+                                let _ = writeln!(out);
+                            } else {
+                                let _ = writeln!(out, "          {line}");
+                            }
+                        }
+                    }
+                    None => {
+                        let _ = writeln!(out, "        · {} (manual)", s.label);
+                    }
                 }
             }
         }
     }
     for (id, why) in &plan.skipped {
-        println!("  skip {id}: {why}");
+        let _ = writeln!(out, "  skip {id}: {why}");
     }
-    for (dir, free) in plan.low_space(&sess.facts) {
-        println!(
+    for (dir, free) in plan.low_space(facts) {
+        let _ = writeln!(
+            out,
             "warning: only {} free on {}; installs may fail with \"No space left on device\"",
             crate::plan::fmt_bytes(free),
             dir.display()
         );
     }
+    out
 }
 
 /// The last `n` lines of a unit log, without its `#` header and trailer.
@@ -2621,7 +2677,7 @@ items = ["alpha"]
         );
         assert_eq!(
             v["rc_duplicates"],
-            serde_json::json!(["~/.bashrc:1: alias ls=lsd"])
+            serde_json::json!(["~/.bashrc:1: alias ls"])
         );
         assert!(!sess.paths.state_file().exists());
 
@@ -2933,5 +2989,236 @@ items = ["alpha"]
             "retry ran revert command for forgotten config: {:?}",
             runner.ran()
         );
+    }
+
+    #[test]
+    fn text_plan_prints_all_lines_of_multiline_commands() {
+        let facts = crate::facts::Facts::sample(std::path::Path::new("/home/user")).without_sudo();
+        let plan = crate::plan::Plan {
+            units: vec![crate::plan::Unit {
+                id: "review-preview".into(),
+                kind: crate::plan::Kind::Tool,
+                action: crate::plan::Action::Install,
+                via: "run".into(),
+                scope: crate::state::Scope::User,
+                steps: vec![crate::plan::UnitStep {
+                    label: "install".into(),
+                    cmd: Some(
+                        "mkdir -p ~/.local/bin\ninstall -m 755 ~/build/review-preview ~/.local/bin/\n\necho done"
+                            .into(),
+                    ),
+                    ..Default::default()
+                }],
+                verify: vec![],
+                deps: vec![],
+                reason: "requested".into(),
+                expect: None,
+                notes: None,
+                resumed: vec![],
+                route: String::new(),
+                entry: String::new(),
+            }],
+            skipped: vec![],
+        };
+        let text = super::format_plan(&plan, &facts);
+        assert!(
+            text.contains(
+                "        $ mkdir -p ~/.local/bin\n          install -m 755 ~/build/review-preview ~/.local/bin/\n\n          echo done\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn status_json_returns_error_when_write_fails() {
+        struct Full;
+        impl std::io::Write for Full {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from_raw_os_error(libc::ENOSPC))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let facts = crate::facts::Facts::sample(dir.path()).without_sudo();
+        let paths = scratch_paths(dir.path());
+        let runner = std::sync::Arc::new(crate::runner::fake::FakeRunner::default());
+        let sess = crate::app::Session::fake(test_catalog(), facts, paths, runner);
+        let err = super::status_with(&sess, true, false, false, |items| {
+            crate::json::write_pretty(&mut Full, items)
+        })
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("writing the output"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn targeted_update_check_scopes_lists_and_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let facts = crate::facts::Facts::sample(dir.path()).without_sudo();
+        let paths = scratch_paths(dir.path());
+        let src = crate::catalog::load::Source {
+            name: "test.toml".into(),
+            text: r#"
+schema = 1
+
+[tools.outdated_a]
+detect = { cmd = "outdated_a --version" }
+install = [{ run = "install-a", latest = { http = "https://example.invalid/a", json = "v" } }]
+
+[tools.outdated_b]
+detect = { cmd = "outdated_b --version" }
+install = [{ run = "install-b", latest = { http = "https://example.invalid/b", json = "v" } }]
+
+[tools.unknown_c]
+detect = { cmd = "unknown_c --version" }
+install = [{ run = "install-c" }]
+
+[tools.external_d]
+detect = { cmd = "external_d --version" }
+install = [{ run = "install-d" }]
+
+[bundles.pair]
+items = ["outdated_a", "external_d"]
+"#
+            .into(),
+        };
+        let cat = crate::catalog::load::load(&[crate::catalog::load::Layer {
+            label: "test".into(),
+            sources: vec![src],
+        }])
+        .unwrap()
+        .catalog;
+        let mut st = crate::state::State::default();
+        for id in ["outdated_a", "outdated_b", "unknown_c"] {
+            st.tools.insert(id.into(), tool_rec(true));
+        }
+        st.save(&paths, &facts).unwrap();
+
+        let runner = std::sync::Arc::new(crate::runner::fake::FakeRunner::default());
+        runner
+            .rule("outdated_a --version", 0, "1.0.0\n")
+            .rule(
+                "command -v outdated_a",
+                0,
+                "/home/user/.local/bin/outdated_a\n",
+            )
+            .rule("outdated_b --version", 0, "1.0.0\n")
+            .rule(
+                "command -v outdated_b",
+                0,
+                "/home/user/.local/bin/outdated_b\n",
+            )
+            .rule("unknown_c --version", 0, "1.0.0\n")
+            .rule(
+                "command -v unknown_c",
+                0,
+                "/home/user/.local/bin/unknown_c\n",
+            )
+            .rule("external_d --version", 0, "1.0.0\n")
+            .rule("command -v external_d", 0, "/usr/bin/external_d\n")
+            .rule("https://example.invalid/a", 0, r#"{"v":"2.0.0"}"#)
+            .rule("https://example.invalid/b", 0, r#"{"v":"2.0.0"}"#);
+        let sess = crate::app::Session::fake(cat, facts, paths, runner.clone());
+
+        // Targeted to one external tool: only `external_d` reported, no HTTP queries run.
+        let (_st, snap, selected) =
+            super::update_prepare(&sess, &["external_d".into()], false, false)
+                .await
+                .unwrap();
+        let only: std::collections::BTreeSet<String> = selected.unwrap().into_iter().collect();
+        let o = super::outdated(&snap, Some(&only));
+        assert!(o.outdated.is_empty(), "unrelated outdated leaked");
+        assert!(o.unknown.is_empty(), "unrelated unknown leaked");
+        assert_eq!(o.external, vec!["external_d"]);
+        assert!(
+            !runner.ran().iter().any(|c| c.starts_with("GET ")),
+            "should not query unrelated tools: {:?}",
+            runner.ran()
+        );
+
+        // Targeted to a bundle: only expanded bundle members are queried and reported.
+        let (_st, snap, selected) = super::update_prepare(&sess, &["pair".into()], true, false)
+            .await
+            .unwrap();
+        let only: std::collections::BTreeSet<String> = selected.unwrap().into_iter().collect();
+        let o = super::outdated(&snap, Some(&only));
+        let outdated_ids: Vec<&str> = o.outdated.iter().map(|t| t.id).collect();
+        assert_eq!(outdated_ids, vec!["outdated_a"]);
+        assert!(o.unknown.is_empty());
+        assert_eq!(o.external, vec!["external_d"]);
+        let gets: Vec<String> = runner
+            .ran()
+            .into_iter()
+            .filter(|c| c.starts_with("GET "))
+            .collect();
+        assert_eq!(gets, vec!["GET https://example.invalid/a"]);
+
+        // Untargeted (no names): all three lists cover every present tool.
+        let (_st, snap, selected) = super::update_prepare(&sess, &[], false, false)
+            .await
+            .unwrap();
+        assert!(selected.is_none());
+        let o = super::outdated(&snap, None);
+        let outdated_ids: Vec<&str> = o.outdated.iter().map(|t| t.id).collect();
+        assert_eq!(outdated_ids, vec!["outdated_a", "outdated_b"]);
+        let unknown_ids: Vec<&str> = o.unknown.iter().map(|t| t.id).collect();
+        assert_eq!(unknown_ids, vec!["unknown_c"]);
+        assert_eq!(o.external, vec!["external_d"]);
+    }
+
+    #[tokio::test]
+    async fn update_check_reports_unknown_installed_version_under_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let facts = crate::facts::Facts::sample(dir.path()).without_sudo();
+        let paths = scratch_paths(dir.path());
+        let src = crate::catalog::load::Source {
+            name: "test.toml".into(),
+            text: r#"
+schema = 1
+
+[tools.noversion]
+detect = { cmd = "command -v noversion" }
+install = [{ run = "install-noversion", latest = { http = "https://example.invalid/nv", json = "v" } }]
+"#
+            .into(),
+        };
+        let cat = crate::catalog::load::load(&[crate::catalog::load::Layer {
+            label: "test".into(),
+            sources: vec![src],
+        }])
+        .unwrap()
+        .catalog;
+        let mut st = crate::state::State::default();
+        st.tools.insert(
+            "noversion".into(),
+            crate::state::ToolRecord {
+                version: None,
+                ..tool_rec(true)
+            },
+        );
+        st.save(&paths, &facts).unwrap();
+        let runner = std::sync::Arc::new(crate::runner::fake::FakeRunner::default());
+        runner
+            .rule(
+                "command -v noversion",
+                0,
+                "/home/user/.local/bin/noversion\n",
+            )
+            .rule("https://example.invalid/nv", 0, r#"{"v":"2.0.0"}"#);
+        let sess = crate::app::Session::fake(cat, facts, paths, runner);
+
+        let (_st, snap, selected) =
+            super::update_prepare(&sess, &["noversion".into()], true, false)
+                .await
+                .unwrap();
+        let only: std::collections::BTreeSet<String> = selected.unwrap().into_iter().collect();
+        let o = super::outdated(&snap, Some(&only));
+        assert!(o.outdated.is_empty());
+        assert_eq!(o.unknown.len(), 1);
+        assert_eq!(o.unknown[0].id, "noversion");
+        assert_eq!(o.unknown[0].error, Some("installed version unknown"));
+        assert!(o.external.is_empty());
     }
 }
