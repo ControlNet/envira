@@ -903,8 +903,10 @@ impl<'a> Planner<'a> {
         let mut seen = BTreeSet::new();
         for t in targets {
             if !self.cat.tools.contains_key(&t.id) {
-                plan.skipped
-                    .push((t.id.clone(), "only tools can be updated".into()));
+                if seen.insert(t.id.clone()) {
+                    plan.skipped
+                        .push((t.id.clone(), "only tools can be updated".into()));
+                }
                 continue;
             }
             visit(t, targets, self.cat, &mut order, &mut seen);
@@ -998,8 +1000,9 @@ impl<'a> Planner<'a> {
     /// Installs/applies `targets` and whatever they need, dependencies first.
     pub fn plan(&mut self, targets: &[String], force: bool) -> Plan {
         let mut plan = Plan::default();
+        let mut seen = BTreeSet::new();
         for t in targets {
-            if plan.units.iter().any(|u| u.id == *t) {
+            if !seen.insert(t.as_str()) || plan.units.iter().any(|u| u.id == *t) {
                 continue;
             }
             if self.present.contains(t) && !force {
@@ -1088,7 +1091,11 @@ impl<'a> Planner<'a> {
     /// Reverts configs (tool uninstall is out of scope).
     pub fn revert(&mut self, ids: &[String]) -> Plan {
         let mut plan = Plan::default();
+        let mut seen = BTreeSet::new();
         for id in ids {
+            if !seen.insert(id.as_str()) {
+                continue;
+            }
             let Some(cf) = self.cat.configs.get(id) else {
                 plan.skipped
                     .push((id.clone(), "only configs can be reverted".into()));
@@ -2016,6 +2023,48 @@ mod tests {
         assert_eq!(
             t.revert_done.keys().cloned().collect::<Vec<_>>(),
             vec!["legacy", "modern"]
+        );
+    }
+
+    #[test]
+    fn revert_plan_and_update_deduplicate_repeated_targets_in_input_order() {
+        let (c, f) = (cat(), Facts::sample(Path::new("/home/user")));
+        let present = set(&["git-settings", "yazi-theme", "bat", "curl"]);
+        let mut p = Planner::new(&c, &f, &present);
+        p.changes.insert("git-settings".into(), None);
+        p.changes.insert("yazi-theme".into(), None);
+        let plan = p.revert(&[
+            "git-settings".into(),
+            "yazi-theme".into(),
+            "git-settings".into(),
+            "bat".into(),
+            "bat".into(),
+        ]);
+        assert_eq!(ids(&plan), vec!["git-settings", "yazi-theme"]);
+        assert_eq!(
+            plan.skipped,
+            vec![("bat".into(), "only configs can be reverted".into())]
+        );
+
+        // Install/apply dedupes both units and skipped entries in input order.
+        let plan = Planner::new(&c, &f, &present).plan(
+            &["herdr".into(), "herdr".into(), "bat".into(), "bat".into()],
+            false,
+        );
+        assert_eq!(ids(&plan), vec!["herdr"]);
+        assert_eq!(plan.skipped, vec![("bat".into(), "already present".into())]);
+
+        // Update dedupes both tool units and non-tool skipped entries.
+        let plan = Planner::new(&c, &f, &present).update(&[
+            target("bat", entry_of(&c, "bat", "apt"), "apt", Scope::System),
+            target("bat", entry_of(&c, "bat", "apt"), "apt", Scope::System),
+            target("git-settings", 0, "config", Scope::User),
+            target("git-settings", 0, "config", Scope::User),
+        ]);
+        assert_eq!(ids(&plan), vec!["bat"]);
+        assert_eq!(
+            plan.skipped,
+            vec![("git-settings".into(), "only tools can be updated".into())]
         );
     }
 
