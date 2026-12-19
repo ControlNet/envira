@@ -905,6 +905,9 @@ impl<'a> Planner<'a> {
                     Ok(_) => self.commit(
                         &t.id,
                         "user copy: its system install needs sudo".into(),
+                        &BTreeSet::new(),
+                        false,
+                        &mut BTreeSet::new(),
                         &mut plan,
                     ),
                     Err(_) => plan.skipped.push((t.id.clone(), "needs sudo".into())),
@@ -986,19 +989,38 @@ impl<'a> Planner<'a> {
     /// Installs/applies `targets` and whatever they need, dependencies first.
     pub fn plan(&mut self, targets: &[String], force: bool) -> Plan {
         let mut plan = Plan::default();
+        // Present targets that will be planned anyway (forced, or finishing a failed install)
+        // must be committed before dependents regardless of argument order.
+        let forced: BTreeSet<&str> = if force {
+            targets.iter().map(String::as_str).collect()
+        } else {
+            targets
+                .iter()
+                .map(String::as_str)
+                .filter(|t| self.finishing.contains_key(*t))
+                .collect()
+        };
+        let mut active = BTreeSet::new();
         for t in targets {
             if plan.units.iter().any(|u| u.id == *t) {
                 continue;
             }
             if self.present.contains(t) && !force {
-                if self.finish(t, &mut plan) {
+                if self.finish(t, &forced, &mut active, &mut plan) {
                     continue;
                 }
                 plan.skipped.push((t.clone(), "already present".into()));
                 continue;
             }
             match self.choose(t) {
-                Ok(_) => self.commit(t, "requested".into(), &mut plan),
+                Ok(_) => self.commit(
+                    t,
+                    "requested".into(),
+                    &forced,
+                    force,
+                    &mut active,
+                    &mut plan,
+                ),
                 Err(e) => plan.skipped.push((t.clone(), e)),
             }
         }
@@ -1010,7 +1032,13 @@ impl<'a> Planner<'a> {
     /// catalog or the machine changed since), as what the earlier steps did cannot be told.
     /// A route that got through every step (cancelled or failed in its detection afterwards)
     /// keeps a unit without steps: its detection runs and records the tool as installed.
-    fn finish(&mut self, id: &str, plan: &mut Plan) -> bool {
+    fn finish(
+        &mut self,
+        id: &str,
+        forced: &BTreeSet<&str>,
+        active: &mut BTreeSet<String>,
+        plan: &mut Plan,
+    ) -> bool {
         let Some((route, done)) = self.finishing.get(id).cloned() else {
             return false;
         };
@@ -1021,7 +1049,7 @@ impl<'a> Planner<'a> {
         let same = route_id(&choice.via, choice.scope, &choice.steps) == route
             && choice.steps.len() >= done.len()
             && choice.steps.iter().zip(&done).all(|(s, d)| &s.label == d);
-        self.commit(id, "requested".into(), plan);
+        self.commit(id, "requested".into(), forced, false, active, plan);
         if same && let Some(u) = plan.units.iter_mut().find(|u| u.id == id) {
             u.steps.drain(..done.len());
             u.resumed = done;
@@ -1029,14 +1057,36 @@ impl<'a> Planner<'a> {
         true
     }
 
-    fn commit(&mut self, id: &str, reason: String, plan: &mut Plan) {
-        if plan.units.iter().any(|u| u.id == id) {
+    fn commit(
+        &mut self,
+        id: &str,
+        reason: String,
+        forced: &BTreeSet<&str>,
+        force: bool,
+        active: &mut BTreeSet<String>,
+        plan: &mut Plan,
+    ) {
+        if plan.units.iter().any(|u| u.id == id) || !active.insert(id.to_string()) {
             return;
         }
-        let Ok(choice) = self.choose(id) else { return };
+        let Ok(choice) = self.choose(id) else {
+            active.remove(id);
+            return;
+        };
         for d in &choice.deps {
             if !self.present.contains(d) {
-                self.commit(d, format!("needed by {id}"), plan);
+                let why = if forced.contains(d.as_str()) {
+                    "requested".into()
+                } else {
+                    format!("needed by {id}")
+                };
+                self.commit(d, why, forced, force, active, plan);
+            } else if forced.contains(d.as_str()) {
+                if force {
+                    self.commit(d, "requested".into(), forced, true, active, plan);
+                } else {
+                    self.finish(d, forced, active, plan);
+                }
             }
         }
         let in_plan: Vec<String> = choice
@@ -1071,6 +1121,7 @@ impl<'a> Planner<'a> {
             notes: None,
             resumed: vec![],
         });
+        active.remove(id);
     }
 
     /// Reverts configs (tool uninstall is out of scope).
@@ -2217,6 +2268,68 @@ mod tests {
         );
         let script = as_script(&nmap);
         assert!(script.contains("sudo env DEBIAN_FRONTEND") && !script.contains("sudo -A"));
+    }
+
+    #[test]
+    fn force_dependencies_do_not_depend_on_argument_order() {
+        let (c, f) = (cat(), Facts::sample(Path::new("/home/user")).without_sudo());
+        fn unit_deps(p: &Plan) -> Vec<(&str, Vec<&str>, &str)> {
+            p.units
+                .iter()
+                .map(|u| {
+                    (
+                        u.id.as_str(),
+                        u.deps.iter().map(String::as_str).collect(),
+                        u.reason.as_str(),
+                    )
+                })
+                .collect()
+        }
+
+        // Direct dependency: go is already present; reversed order must still wire gotify -> go.
+        let present = set(&["go", "curl"]);
+        let fwd = Planner::new(&c, &f, &present).plan(&["go".into(), "gotify".into()], true);
+        let rev = Planner::new(&c, &f, &present).plan(&["gotify".into(), "go".into()], true);
+        let expected = vec![
+            ("go", vec![], "requested"),
+            ("gotify", vec!["go"], "requested"),
+        ];
+        assert_eq!(unit_deps(&fwd), expected);
+        assert_eq!(unit_deps(&rev), expected);
+
+        // Multi-step chain with all present: codex -> nodejs -> fnm.
+        let present = set(&[
+            "fnm",
+            "nodejs",
+            "codex",
+            "npm-prefix",
+            "curl",
+            "unzip",
+            "libatomic",
+        ]);
+        let fwd = Planner::new(&c, &f, &present)
+            .plan(&["fnm".into(), "nodejs".into(), "codex".into()], true);
+        let rev = Planner::new(&c, &f, &present)
+            .plan(&["codex".into(), "nodejs".into(), "fnm".into()], true);
+        let expected = vec![
+            ("fnm", vec![], "requested"),
+            ("nodejs", vec!["fnm"], "requested"),
+            ("codex", vec!["nodejs"], "requested"),
+        ];
+        assert_eq!(unit_deps(&fwd), expected);
+        assert_eq!(unit_deps(&rev), expected);
+
+        // Missing intermediate (nodejs) between forced codex and present forced fnm.
+        let present = set(&["fnm", "npm-prefix", "curl", "unzip", "libatomic"]);
+        let fwd = Planner::new(&c, &f, &present).plan(&["fnm".into(), "codex".into()], true);
+        let rev = Planner::new(&c, &f, &present).plan(&["codex".into(), "fnm".into()], true);
+        let expected = vec![
+            ("fnm", vec![], "requested"),
+            ("nodejs", vec!["fnm"], "needed by codex"),
+            ("codex", vec!["nodejs"], "requested"),
+        ];
+        assert_eq!(unit_deps(&fwd), expected);
+        assert_eq!(unit_deps(&rev), expected);
     }
 
     /// Index of the first install entry of `id` using `via` (a method name or `run`).
