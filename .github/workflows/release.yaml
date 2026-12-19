@@ -158,8 +158,9 @@ jobs:
             dist/catalog.toml
 
   # Only after every test passed: a cancelled test job is neither cancelled() nor failure() here.
+  # Only main deploys: a tag run that finishes after a newer main push would roll the site back.
   release-web:
-    if: ${{ github.event_name == 'push' && needs.test.result == 'success' && needs.rust.result == 'success' }}
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.test.result == 'success' && needs.rust.result == 'success' }}
     needs: [test, rust]
     uses: ./.github/workflows/release_web.yaml
     secrets:
