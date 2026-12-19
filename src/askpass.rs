@@ -36,12 +36,13 @@ pub struct Askpass {
 
 impl Askpass {
     pub fn start(password: Secret) -> std::io::Result<Askpass> {
+        let target = helper_target(&std::env::current_exe()?)?;
         // 0700, as tempfile makes it.
         let dir = tempfile::Builder::new()
             .prefix("envira-askpass-")
             .tempdir()?;
         let helper = dir.path().join(HELPER);
-        std::os::unix::fs::symlink(std::env::current_exe()?, &helper)?;
+        std::os::unix::fs::symlink(target, &helper)?;
         let listener = UnixListener::bind(dir.path().join("sock"))?;
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -63,6 +64,12 @@ impl Askpass {
     fn dir(&self) -> &Path {
         self.dir.path()
     }
+}
+
+/// Resolves the helper symlink target, stripping Linux's ` (deleted)` suffix after a self-update
+/// and verifying the replacement binary exists before launching the run.
+fn helper_target(exe: &Path) -> std::io::Result<PathBuf> {
+    crate::selfupdate::live_path(exe).canonicalize()
 }
 
 impl Drop for Askpass {
@@ -212,6 +219,23 @@ mod tests {
         assert!(descends_from(10, 10, parent));
         assert!(!descends_from(40, 10, parent));
         assert!(!descends_from(30, 99, parent));
+    }
+
+    #[test]
+    fn helper_target_strips_deleted_suffix_and_checks_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("envira");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+
+        let deleted = PathBuf::from(format!("{} (deleted)", bin.display()));
+        let got = helper_target(&deleted).unwrap();
+        assert_eq!(got, bin.canonicalize().unwrap());
+
+        let missing = dir.path().join("gone (deleted)");
+        assert_eq!(
+            helper_target(&missing).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
     }
 
     #[test]
