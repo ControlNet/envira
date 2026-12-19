@@ -1244,9 +1244,13 @@ pub fn as_script(plan: &Plan) -> String {
         ));
         // As envira runs it: in a temp dir of its own (`ENVIRA_TMP`), removed afterwards, so
         // a download into the working directory does not land in (or over) the caller's files.
-        s.push_str(
-            "(\n  ENVIRA_TMP=$(mktemp -d) && export ENVIRA_TMP && trap 'rm -rf \"$ENVIRA_TMP\"' EXIT && cd \"$ENVIRA_TMP\"\n",
-        );
+        s.push_str(concat!(
+            "(\n",
+            "  ENVIRA_TMP=$(mktemp -d) || exit 1\n",
+            "  export ENVIRA_TMP\n",
+            "  trap 'rm -rf -- \"$ENVIRA_TMP\"' EXIT\n",
+            "  cd -- \"$ENVIRA_TMP\" || exit 1\n",
+        ));
         for st in &u.steps {
             let cmd = st.cmd.as_deref().map(by_hand);
             let line = match (&st.check, &st.only_if, &cmd) {
@@ -1793,6 +1797,87 @@ mod tests {
         assert!(!d.path().join("f").exists());
         let tmp = std::fs::read_to_string(&out).unwrap();
         assert!(!Path::new(tmp.trim()).exists(), "{tmp}");
+    }
+
+    #[test]
+    fn as_script_stops_when_temp_dir_creation_or_cd_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let caller_file = d.path().join("go.tar.gz");
+        std::fs::write(&caller_file, "original").unwrap();
+        let precious = d.path().join("precious");
+        std::fs::create_dir(&precious).unwrap();
+        let unit = Unit {
+            entry: String::new(),
+            id: "go".into(),
+            kind: Kind::Tool,
+            action: Action::Install,
+            via: "run".into(),
+            scope: Scope::User,
+            steps: vec![UnitStep {
+                label: "download".into(),
+                cmd: Some("echo overwritten > go.tar.gz".into()),
+                ..Default::default()
+            }],
+            verify: vec![],
+            deps: vec![],
+            reason: "requested".into(),
+            expect: None,
+            notes: None,
+            resumed: vec![],
+            route: String::new(),
+        };
+        let script = as_script(&Plan {
+            units: vec![unit],
+            skipped: vec![],
+        });
+        // 1. Failing mktemp -d (missing TMPDIR) must abort the unit and leave caller files and
+        //    any pre-existing ENVIRA_TMP untouched.
+        let st = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .current_dir(d.path())
+            .env("TMPDIR", d.path().join("missing"))
+            .env("ENVIRA_TMP", &precious)
+            .status()
+            .unwrap();
+        assert!(
+            !st.success(),
+            "script should fail when mktemp fails:\n{script}"
+        );
+        assert_eq!(std::fs::read_to_string(&caller_file).unwrap(), "original");
+        assert!(
+            precious.is_dir(),
+            "trap must not remove pre-existing ENVIRA_TMP"
+        );
+
+        // 2. Failing cd after mktemp must abort the unit and leave caller files untouched.
+        let fake_bin = d.path().join("bin");
+        std::fs::create_dir(&fake_bin).unwrap();
+        let fake_mktemp = fake_bin.join("mktemp");
+        std::fs::write(
+            &fake_mktemp,
+            format!(
+                "#!/usr/bin/env bash\necho '{}'\n",
+                d.path().join("no-such-dir").display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_mktemp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            fake_bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let st = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .current_dir(d.path())
+            .env("PATH", path)
+            .status()
+            .unwrap();
+        assert!(!st.success(), "script should fail when cd fails:\n{script}");
+        assert_eq!(std::fs::read_to_string(&caller_file).unwrap(), "original");
     }
 
     #[test]
