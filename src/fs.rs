@@ -652,6 +652,44 @@ fn remove_ini_key(path: &Path, section: &str, key: &str, prior: Option<&str>) ->
     Ok(())
 }
 
+/// True when a line opens a multi-line value (unclosed `(`, unclosed quote, or trailing `\`),
+/// so replacing only this line would leave the file syntactically invalid.
+fn opens_multiline(line: &str) -> bool {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut parens: usize = 0;
+    let mut prev: Option<char> = None;
+    for ch in line.chars() {
+        if escaped {
+            escaped = false;
+            prev = Some(ch);
+            continue;
+        }
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                }
+            }
+            Some('"') => match ch {
+                '\\' => escaped = true,
+                '"' => quote = None,
+                _ => {}
+            },
+            _ => match ch {
+                '\\' => escaped = true,
+                '\'' | '"' => quote = Some(ch),
+                '#' if prev.is_none_or(|p| p.is_whitespace() || matches!(p, '(' | ';')) => break,
+                '(' => parens += 1,
+                ')' => parens = parens.saturating_sub(1),
+                _ => {}
+            },
+        }
+        prev = Some(ch);
+    }
+    parens > 0 || quote.is_some() || escaped
+}
+
 /// One whole line, found by `pattern`: replaced when it differs, else inserted after the first line
 /// matching `after` (appended when it is empty or matches nothing). Recorded under the pattern as key.
 pub fn line(
@@ -687,6 +725,16 @@ pub fn line(
             "{}: {matching} lines match {pattern:?} and not all are `{text}`; envira edits one \
              line, so leave one of them and run it again",
             path.display()
+        );
+    }
+    if let Some(i) = found
+        && opens_multiline(&lines[i])
+    {
+        bail!(
+            "{}:{}: matched line opens a multi-line value; envira only edits a single line, so \
+             update it by hand",
+            path.display(),
+            i + 1
         );
     }
     b.record_key(path, pattern, "line", found.map(|i| lines[i].clone()))?;
@@ -1133,6 +1181,58 @@ mod tests {
             "export ZSH=\"$HOME/.oh-my-zsh\"\nZSH_THEME=\"robbyrussell\"\nsource x\n"
         );
         assert!(line(&b, &f, "(", "x", None, true).is_err());
+    }
+
+    #[test]
+    fn line_refuses_to_replace_multiline_value() {
+        let (d, b) = setup();
+        let f = d.path().join(".zshrc");
+        let want = "plugins=(git zsh-autosuggestions zsh-syntax-highlighting)";
+        let multiline = "# header\nplugins=(\n  git\n  docker\n)\n";
+        std::fs::write(&f, multiline).unwrap();
+        assert!(!line(&b, &f, r"^plugins=\(", want, None, true).unwrap());
+        let err = line(&b, &f, r"^plugins=\(", want, None, false).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains(&f.display().to_string()), "{msg}");
+        assert!(msg.contains(":2:"), "expected line number 2 in: {msg}");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), multiline);
+        assert!(
+            b.load(&f).unwrap().is_none(),
+            "must not record a backup on refusal"
+        );
+
+        // Closing `)` inside a comment does not close the array.
+        let commented = "plugins=( # )\n  git\n)\n";
+        std::fs::write(&f, commented).unwrap();
+        assert!(line(&b, &f, r"^plugins=\(", want, None, false).is_err());
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), commented);
+
+        // Trailing backslash continuation and unclosed quote are refused too.
+        let cont = "export TERM=\\\n  xterm-256color\n";
+        std::fs::write(&f, cont).unwrap();
+        assert!(
+            line(
+                &b,
+                &f,
+                "^export TERM=",
+                "export TERM=xterm-256color",
+                None,
+                false
+            )
+            .is_err()
+        );
+        let unclosed_q = "ZSH_THEME=\"multi\nline\"\n";
+        std::fs::write(&f, unclosed_q).unwrap();
+        assert!(line(&b, &f, "^ZSH_THEME=", "ZSH_THEME=\"mzz-ys\"", None, false).is_err());
+
+        // Single-line values (including `(` inside quotes or comments) still replace normally.
+        std::fs::write(&f, "plugins=(git) # (comment\nZSH_THEME=\"a(b\"\n").unwrap();
+        assert!(line(&b, &f, r"^plugins=\(", want, None, false).unwrap());
+        assert!(line(&b, &f, "^ZSH_THEME=", "ZSH_THEME=\"mzz-ys\"", None, false).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&f).unwrap(),
+            format!("{want}\nZSH_THEME=\"mzz-ys\"\n")
+        );
     }
 
     #[test]
