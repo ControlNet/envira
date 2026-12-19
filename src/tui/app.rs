@@ -211,7 +211,11 @@ pub enum Cmd {
         seen: BTreeSet<String>,
     },
     /// Record these tools as managed, likewise.
-    Adopt(Vec<(String, crate::state::ToolRecord)>),
+    Adopt {
+        records: Vec<(String, crate::state::ToolRecord)>,
+        /// Ids shown so far (a first run counts the whole catalog).
+        seen: BTreeSet<String>,
+    },
     StartRun {
         plan: Plan,
         command: String,
@@ -851,12 +855,13 @@ impl App {
         for (id, rec) in &records {
             state.tools.insert(id.clone(), rec.clone());
         }
+        let seen = state.seen.clone();
         self.notify(match &ids[..] {
             [one] => format!("{one} is now managed"),
             many => format!("{} tools are now managed", many.len()),
         });
         self.detecting = true;
-        vec![Cmd::Adopt(records), Cmd::Refresh(Fetch::CacheOnly)]
+        vec![Cmd::Adopt { records, seen }, Cmd::Refresh(Fetch::CacheOnly)]
     }
 
     /// Records a mouse target while drawing.
@@ -2662,7 +2667,7 @@ pub mod tests {
         assert!(adoptable.len() >= 3, "{adoptable:?}");
         a.cursor = a.rows().iter().position(|i| i.id == adoptable[0]).unwrap();
         let cmds = a.on_key(key(KeyCode::Char('A')));
-        assert!(matches!(cmds[..], [Cmd::Adopt(_), Cmd::Refresh(_)]));
+        assert!(matches!(cmds[..], [Cmd::Adopt { .. }, Cmd::Refresh(_)]));
         let rec = &a.state.as_ref().unwrap().tools[&adoptable[0]];
         assert_eq!(rec.method.as_deref(), Some("script"));
         assert!(
