@@ -1416,7 +1416,8 @@ pub async fn retry(sess: &Session, opts: &RunOpts) -> Result<i32> {
         rec.unfinished_units()
             .map(|u| (u.id.as_str(), u.action.as_str())),
     )
-    .progress(&rec.units, Some(&sess.paths.run_dir(&run_id)));
+    .progress(&rec.units, Some(&sess.paths.run_dir(&run_id)))
+    .retain_reverts(&state.config_changes());
     if t.is_empty() {
         // Only the shell environment was left behind: bring it up to date.
         if let Some(e) = &rec.shell_env_error {
@@ -1446,8 +1447,10 @@ pub async fn retry(sess: &Session, opts: &RunOpts) -> Result<i32> {
         }
         if opts.json {
             crate::json::emit(&crate::json::plan_event(&Plan::default(), &sess.facts));
-        } else {
+        } else if rec.unfinished().is_empty() {
             println!("Nothing failed in run {run_id}.");
+        } else {
+            println!("Nothing left to retry in run {run_id}.");
         }
         return Ok(0);
     }
@@ -1502,11 +1505,7 @@ pub fn forget_configs(sess: &Session, items: &[String], opts: &RunOpts) -> Resul
         return Ok(0);
     }
     let json = opts.json;
-    State::update(&sess.paths, &sess.facts, |st| {
-        for i in items {
-            st.configs.remove(i);
-        }
-    })?;
+    State::forget_configs(&sess.paths, &sess.facts, items)?;
     if json {
         crate::json::emit(&serde_json::json!({"event": "forgotten", "ids": items}));
         return Ok(0);
@@ -2860,5 +2859,79 @@ items = ["alpha"]
         );
         let st = crate::state::State::load(&sess.paths).unwrap().unwrap();
         assert!(st.is_managed("bat") && st.is_managed("ncdu"));
+    }
+
+    #[tokio::test]
+    async fn forget_retires_applying_journal_and_retry_skips_forgotten_revert() {
+        let (_dir, sess, runner) = doctor_fixture();
+        // An interrupted apply left journals for both ienv and git-settings.
+        let run_id = "20261201-120000";
+        let run_dir = sess.paths.run_dir(run_id);
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(
+            crate::state::applying_file(&run_dir, "ienv"),
+            "\"921573df31e1bb10\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            crate::state::applying_file(&run_dir, "git-settings"),
+            "\"deadbeef00000001\"\n",
+        )
+        .unwrap();
+        // A failed revert of ienv is the last run.
+        let rec = crate::state::RunRecord {
+            id: run_id.into(),
+            command: "config revert".into(),
+            started: "2026-12-01T12:00:00Z".into(),
+            finished: Some("2026-12-01T12:00:01Z".into()),
+            units: vec![crate::state::UnitRecord {
+                id: "ienv".into(),
+                action: "revert".into(),
+                via: "config".into(),
+                outcome: "failed".into(),
+                seconds: 1.0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        rec.save(&sess.paths, &sess.facts).unwrap();
+        let st = crate::state::State {
+            last_run: Some(run_id.into()),
+            ..Default::default()
+        };
+        st.save(&sess.paths, &sess.facts).unwrap();
+
+        let opts = crate::cli::RunOpts {
+            yes: true,
+            dry_run: false,
+            quiet: true,
+            json: false,
+        };
+        assert_eq!(
+            super::forget_configs(&sess, &["ienv".into()], &opts).unwrap(),
+            0
+        );
+
+        // Reloading state must not resurrect ienv from its .applying journal, while other
+        // configs' journals remain intact.
+        let reloaded = crate::state::State::load(&sess.paths).unwrap().unwrap();
+        assert!(
+            !reloaded.configs.contains_key("ienv"),
+            "{:?}",
+            reloaded.configs
+        );
+        assert!(reloaded.configs.contains_key("git-settings"));
+        assert!(!crate::state::applying_file(&run_dir, "ienv").exists());
+        assert!(crate::state::applying_file(&run_dir, "git-settings").exists());
+
+        // Even with a replacement ienv file present, retry must not run any revert step.
+        runner.rule("ienv.sh", 0, "");
+        let code = super::retry(&sess, &opts).await.unwrap();
+        assert_eq!(code, 0);
+        assert!(
+            !runner.ran().iter().any(|c| c.contains("rm -f")),
+            "retry ran revert command for forgotten config: {:?}",
+            runner.ran()
+        );
     }
 }

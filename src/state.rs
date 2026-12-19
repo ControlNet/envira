@@ -240,6 +240,19 @@ impl State {
         Ok(st)
     }
 
+    /// Drops the records of `ids` and retires their `<run>/<id>.applying` journals so a later
+    /// `State::load` does not bring them back.
+    pub fn forget_configs(paths: &Paths, facts: &Facts, ids: &[String]) -> Result<State> {
+        let _lock = StateFileLock::take(paths, facts)?;
+        let mut st = State::load(paths)?.unwrap_or_default();
+        for id in ids {
+            st.configs.remove(id);
+        }
+        st.save(paths, facts)?;
+        clear_unfinished_applies_for(paths, ids)?;
+        Ok(st)
+    }
+
     /// Desired ids: bundle members plus `include`, minus `exclude`.
     pub fn desired(&self, cat: &Catalog) -> BTreeSet<String> {
         let mut d: BTreeSet<String> = self
@@ -647,6 +660,25 @@ pub fn clear_unfinished_applies(paths: &Paths) {
     }
 }
 
+/// Removes `<run>/<id>.applying` journals for `ids` across all runs.
+pub fn clear_unfinished_applies_for(paths: &Paths, ids: &[String]) -> Result<()> {
+    for run in list_runs(paths) {
+        let dir = paths.run_dir(&run);
+        if !dir.is_dir() {
+            continue;
+        }
+        for id in ids {
+            let path = applying_file(&dir, id);
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("removing {}", path.display())),
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The steps noted in a progress file, in order.
 pub fn read_progress(run_dir: &Path, id: &str) -> Vec<String> {
     read_journal(&progress_file(run_dir, id))
@@ -988,6 +1020,40 @@ mod tests {
                 .unwrap(),
             &["b", "c"]
         );
+    }
+
+    #[test]
+    fn forgetting_a_config_retires_its_applying_journals_across_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let facts = Facts::sample(dir.path());
+        let paths = Paths {
+            state_dir: dir.path().join("s"),
+            config_dir: dir.path().join("c"),
+            cache_dir: dir.path().join("k"),
+        };
+        let r1 = paths.run_dir("20260101-000000");
+        let r2 = paths.run_dir("20260102-000000");
+        std::fs::create_dir_all(&r1).unwrap();
+        std::fs::create_dir_all(&r2).unwrap();
+        // A stray non-directory entry in logs/ must not break journal cleanup.
+        std::fs::write(paths.logs_dir().join("notes.txt"), "hi").unwrap();
+        std::fs::write(applying_file(&r1, "ienv"), "\"k1\"\n").unwrap();
+        std::fs::write(applying_file(&r2, "ienv"), "\"k2\"\n").unwrap();
+        std::fs::write(applying_file(&r2, "other"), "\"k3\"\n").unwrap();
+
+        let st = State::forget_configs(&paths, &facts, &["ienv".into()]).unwrap();
+        assert!(!st.configs.contains_key("ienv"));
+        assert!(st.configs.contains_key("other"));
+
+        let reloaded = State::load(&paths).unwrap().unwrap();
+        assert!(!reloaded.configs.contains_key("ienv"));
+        assert_eq!(
+            reloaded.configs["other"].changed,
+            Some(vec!["k3".to_string()])
+        );
+        assert!(!applying_file(&r1, "ienv").exists());
+        assert!(!applying_file(&r2, "ienv").exists());
+        assert!(applying_file(&r2, "other").exists());
     }
 
     #[test]
