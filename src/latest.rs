@@ -258,10 +258,27 @@ pub async fn check(
     cache: &mut Cache,
     fetch: Fetch,
 ) -> BTreeMap<String, Latest> {
+    check_only(cat, facts, snap, None, runner, cache, fetch).await
+}
+
+/// Latest versions of the present, updatable tools in `snap`, restricted to `only` when given.
+/// Identical queries run once. Returns the answers; the cache is updated in place.
+pub async fn check_only(
+    cat: &Catalog,
+    facts: &Facts,
+    snap: &Snapshot,
+    only: Option<&std::collections::BTreeSet<String>>,
+    runner: &dyn Runner,
+    cache: &mut Cache,
+    fetch: Fetch,
+) -> BTreeMap<String, Latest> {
     let now = Local::now();
     let mut wanted: Vec<(String, Expanded)> = Vec::new();
     let mut out = BTreeMap::new();
     for i in &snap.items {
+        if only.is_some_and(|set| !set.contains(&i.id)) {
+            continue;
+        }
         let Some(route) = i.route.as_ref().filter(|_| i.present) else {
             continue;
         };

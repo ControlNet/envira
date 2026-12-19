@@ -1126,14 +1126,15 @@ pub async fn install(sess: &Session, items: &[String], force: bool, opts: &RunOp
     run_plan(sess, &build, state, "install", opts).await
 }
 
-pub async fn update(
+async fn update_prepare(
     sess: &Session,
     items: &[String],
-    check: bool,
     refresh: bool,
     offline: bool,
-    opts: &RunOpts,
-) -> Result<i32> {
+) -> Result<(Option<State>, Snapshot, Option<Vec<String>>)> {
+    let selected = (!items.is_empty())
+        .then(|| sess.expand_targets(items))
+        .transpose()?;
     let state = sess.state()?;
     let mut snap = sess.snapshot(state.as_ref()).await;
     let fetch = if offline {
@@ -1143,13 +1144,32 @@ pub async fn update(
     } else {
         Fetch::IfStale
     };
-    sess.apply_latest(&mut snap, fetch).await;
-    let explicit = !items.is_empty();
-    let ids = if explicit {
-        sess.expand_targets(items)?
-    } else {
-        snap.outdated()
-    };
+    let only: Option<BTreeSet<String>> = selected.as_ref().map(|v| v.iter().cloned().collect());
+    sess.apply_latest_for(&mut snap, only.as_ref(), fetch).await;
+    Ok((state, snap, selected))
+}
+
+pub async fn update(
+    sess: &Session,
+    items: &[String],
+    check: bool,
+    refresh: bool,
+    offline: bool,
+    opts: &RunOpts,
+) -> Result<i32> {
+    let (state, snap, selected) = update_prepare(sess, items, refresh, offline).await?;
+    if check {
+        let only: Option<BTreeSet<String>> = selected.map(|v| v.into_iter().collect());
+        let o = outdated(&snap, only.as_ref());
+        if opts.json {
+            crate::json::print(&o)?;
+        } else {
+            print_outdated(&o);
+        }
+        return Ok(0);
+    }
+    let explicit = selected.is_some();
+    let ids = selected.unwrap_or_else(|| snap.outdated());
     let mut targets = Vec::new();
     let mut skipped = Vec::new();
     for id in &ids {
@@ -1159,15 +1179,6 @@ pub async fn update(
             Err(why) if explicit => skipped.push((id.clone(), why)),
             Err(_) => {}
         }
-    }
-    if check {
-        let o = outdated(&snap);
-        if opts.json {
-            crate::json::print(&o)?;
-        } else {
-            print_outdated(&o);
-        }
-        return Ok(0);
     }
     if opts.json && targets.is_empty() {
         // Nothing to run: the plan says what was left out and why.
@@ -1234,11 +1245,13 @@ struct UnknownLatest<'a> {
     error: Option<&'a str>,
 }
 
-fn outdated(snap: &Snapshot) -> Outdated<'_> {
+fn outdated<'a>(snap: &'a Snapshot, only: Option<&BTreeSet<String>>) -> Outdated<'a> {
     let tools = || {
-        snap.items
-            .iter()
-            .filter(|i| i.present && i.kind == crate::plan::Kind::Tool)
+        snap.items.iter().filter(|i| {
+            i.present
+                && i.kind == crate::plan::Kind::Tool
+                && only.is_none_or(|set| set.contains(&i.id))
+        })
     };
     Outdated {
         outdated: tools()
@@ -2954,5 +2967,120 @@ items = ["alpha"]
         .await
         .unwrap_err();
         assert!(format!("{err:#}").contains("writing the output"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn targeted_update_check_scopes_lists_and_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let facts = crate::facts::Facts::sample(dir.path()).without_sudo();
+        let paths = scratch_paths(dir.path());
+        let src = crate::catalog::load::Source {
+            name: "test.toml".into(),
+            text: r#"
+schema = 1
+
+[tools.outdated_a]
+detect = { cmd = "outdated_a --version" }
+install = [{ run = "install-a", latest = { http = "https://example.invalid/a", json = "v" } }]
+
+[tools.outdated_b]
+detect = { cmd = "outdated_b --version" }
+install = [{ run = "install-b", latest = { http = "https://example.invalid/b", json = "v" } }]
+
+[tools.unknown_c]
+detect = { cmd = "unknown_c --version" }
+install = [{ run = "install-c" }]
+
+[tools.external_d]
+detect = { cmd = "external_d --version" }
+install = [{ run = "install-d" }]
+
+[bundles.pair]
+items = ["outdated_a", "external_d"]
+"#
+            .into(),
+        };
+        let cat = crate::catalog::load::load(&[crate::catalog::load::Layer {
+            label: "test".into(),
+            sources: vec![src],
+        }])
+        .unwrap()
+        .catalog;
+        let mut st = crate::state::State::default();
+        for id in ["outdated_a", "outdated_b", "unknown_c"] {
+            st.tools.insert(id.into(), tool_rec(true));
+        }
+        st.save(&paths, &facts).unwrap();
+
+        let runner = std::sync::Arc::new(crate::runner::fake::FakeRunner::default());
+        runner
+            .rule("outdated_a --version", 0, "1.0.0\n")
+            .rule(
+                "command -v outdated_a",
+                0,
+                "/home/user/.local/bin/outdated_a\n",
+            )
+            .rule("outdated_b --version", 0, "1.0.0\n")
+            .rule(
+                "command -v outdated_b",
+                0,
+                "/home/user/.local/bin/outdated_b\n",
+            )
+            .rule("unknown_c --version", 0, "1.0.0\n")
+            .rule(
+                "command -v unknown_c",
+                0,
+                "/home/user/.local/bin/unknown_c\n",
+            )
+            .rule("external_d --version", 0, "1.0.0\n")
+            .rule("command -v external_d", 0, "/usr/bin/external_d\n")
+            .rule("https://example.invalid/a", 0, r#"{"v":"2.0.0"}"#)
+            .rule("https://example.invalid/b", 0, r#"{"v":"2.0.0"}"#);
+        let sess = crate::app::Session::fake(cat, facts, paths, runner.clone());
+
+        // Targeted to one external tool: only `external_d` reported, no HTTP queries run.
+        let (_st, snap, selected) =
+            super::update_prepare(&sess, &["external_d".into()], false, false)
+                .await
+                .unwrap();
+        let only: std::collections::BTreeSet<String> = selected.unwrap().into_iter().collect();
+        let o = super::outdated(&snap, Some(&only));
+        assert!(o.outdated.is_empty(), "unrelated outdated leaked");
+        assert!(o.unknown.is_empty(), "unrelated unknown leaked");
+        assert_eq!(o.external, vec!["external_d"]);
+        assert!(
+            !runner.ran().iter().any(|c| c.starts_with("GET ")),
+            "should not query unrelated tools: {:?}",
+            runner.ran()
+        );
+
+        // Targeted to a bundle: only expanded bundle members are queried and reported.
+        let (_st, snap, selected) = super::update_prepare(&sess, &["pair".into()], true, false)
+            .await
+            .unwrap();
+        let only: std::collections::BTreeSet<String> = selected.unwrap().into_iter().collect();
+        let o = super::outdated(&snap, Some(&only));
+        let outdated_ids: Vec<&str> = o.outdated.iter().map(|t| t.id).collect();
+        assert_eq!(outdated_ids, vec!["outdated_a"]);
+        assert!(o.unknown.is_empty());
+        assert_eq!(o.external, vec!["external_d"]);
+        let gets: Vec<String> = runner
+            .ran()
+            .into_iter()
+            .filter(|c| c.starts_with("GET "))
+            .collect();
+        assert_eq!(gets, vec!["GET https://example.invalid/a"]);
+
+        // Untargeted (no names): all three lists cover every present tool.
+        let (_st, snap, selected) = super::update_prepare(&sess, &[], false, false)
+            .await
+            .unwrap();
+        assert!(selected.is_none());
+        let o = super::outdated(&snap, None);
+        let outdated_ids: Vec<&str> = o.outdated.iter().map(|t| t.id).collect();
+        assert_eq!(outdated_ids, vec!["outdated_a", "outdated_b"]);
+        let unknown_ids: Vec<&str> = o.unknown.iter().map(|t| t.id).collect();
+        assert_eq!(unknown_ids, vec!["unknown_c"]);
+        assert_eq!(o.external, vec!["external_d"]);
     }
 }

@@ -177,11 +177,22 @@ impl Session {
 
     /// Adds latest versions (from the cache, or queried per `fetch`) and marks outdated tools.
     pub async fn apply_latest(&self, snap: &mut Snapshot, fetch: Fetch) {
+        self.apply_latest_for(snap, None, fetch).await;
+    }
+
+    /// Adds latest versions for `only` (or every present tool when `None`).
+    pub async fn apply_latest_for(
+        &self,
+        snap: &mut Snapshot,
+        only: Option<&BTreeSet<String>>,
+        fetch: Fetch,
+    ) {
         let mut cache = latest::Cache::load(&self.paths);
-        let answers = latest::check(
+        let answers = latest::check_only(
             &self.catalog,
             &self.facts,
             snap,
+            only,
             self.runner.as_ref(),
             &mut cache,
             fetch,
