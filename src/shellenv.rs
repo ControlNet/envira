@@ -222,26 +222,54 @@ pub fn install(
     Ok(changed)
 }
 
-/// Lines in rc files, outside envira's block, that duplicate what envira renders (for `doctor`).
+/// True when `value` refers to `$var` (or `${var...}`), making envira's export a pass-through
+/// that depends on the user's own assignment.
+fn refers_to_var(value: &str, var: &str) -> bool {
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    for (i, _) in value.match_indices('$') {
+        let rest = &value[i + 1..];
+        let body = rest.strip_prefix('{').unwrap_or(rest);
+        if let Some(tail) = body.strip_prefix(var)
+            && !tail.as_bytes().first().copied().is_some_and(is_ident)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Lines in rc files, outside envira's block, that overlap what envira renders (for `doctor`).
+/// Reports only the file, line number and what matched, never the rest of the line.
 pub fn rc_duplicates(cat: &Catalog, facts: &Facts, present: &BTreeSet<String>) -> Vec<String> {
-    let mut needles: Vec<String> = Vec::new();
+    let mut needles: Vec<(String, String)> = Vec::new();
+    let mut paths: Vec<(String, String)> = Vec::new();
     for (id, t) in &cat.tools {
         if !present.contains(id) {
             continue;
         }
         let Some(sh) = &t.shell else { continue };
-        needles.extend(sh.alias.keys().map(|a| format!("alias {a}=")));
-        needles.extend(sh.env.keys().map(|k| format!("export {k}=")));
         needles.extend(
-            sh.path
-                .iter()
-                .filter_map(|p| p.strip_prefix("~/"))
-                .map(|p| p.to_string()),
+            sh.alias
+                .keys()
+                .map(|a| (format!("alias {a}="), format!("alias {a}"))),
         );
+        needles.extend(
+            sh.env
+                .iter()
+                .filter(|(k, v)| !refers_to_var(v, k))
+                .map(|(k, _)| (format!("export {k}="), format!("export {k}"))),
+        );
+        paths.extend(sh.path.iter().filter_map(|p| {
+            p.strip_prefix("~/")
+                .map(|rest| (rest.to_string(), p.clone()))
+        }));
         if sh.init.values().any(|i| i.contains("fnm env")) {
-            needles.push("fnm env".into());
+            needles.push(("fnm env".into(), "fnm env".into()));
         }
     }
+    // Check named assignments and init snippets before PATH dirs so `export FNM_PATH=~/.local/share/fnm`
+    // reports `export FNM_PATH` rather than the path substring.
+    needles.extend(paths);
     let mut out = Vec::new();
     for (_, rc) in rc_files(facts) {
         let Ok(text) = std::fs::read_to_string(&rc) else {
@@ -256,10 +284,10 @@ pub fn rc_duplicates(cat: &Catalog, facts: &Facts, present: &BTreeSet<String>) -
                 inside = false;
             } else if !inside
                 && !t.starts_with('#')
-                && needles.iter().any(|nd| t.contains(nd.as_str()))
+                && let Some((_, label)) = needles.iter().find(|(nd, _)| t.contains(nd.as_str()))
             {
                 out.push(format!(
-                    "~/{}:{}: {t}",
+                    "~/{}:{}: {label}",
                     rc.file_name().unwrap_or_default().to_string_lossy(),
                     n + 1
                 ));
@@ -522,8 +550,71 @@ mod tests {
         ));
         assert_eq!(
             rc_duplicates(&cat, &facts, &present),
-            vec!["~/.zshrc:1: alias ls=lsd"]
+            vec!["~/.zshrc:1: alias ls"]
         );
+    }
+
+    #[test]
+    fn rc_duplicates_redacts_values_and_skips_pass_through_exports() {
+        let (d, mut cat, facts, _paths) = setup();
+        // Custom tool checking `$VAR` pass-through vs `$VAR_SUFFIX` (different variable).
+        cat.tools.insert(
+            "custom".into(),
+            crate::catalog::Tool {
+                shell: Some(crate::catalog::ShellSpec {
+                    env: [
+                        ("MY_TOKEN".into(), "$MY_TOKEN".into()),
+                        ("MY_OTHER".into(), "$MY_OTHER_SUFFIX".into()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        std::fs::write(
+            d.path().join(".zshrc"),
+            concat!(
+                "export INFISICAL_CLIENT_SECRET=top-secret-value\n",
+                "export INFISICAL_PROJECT_ID=review-marker\n",
+                "export BUN_INSTALL=/custom/secret/bun\n",
+                "alias ls='lsd --secret-flag'\n",
+                "export PATH=\"$HOME/.bun/bin:$PATH\" # private note\n",
+                "eval \"$(fnm env --secret)\"\n",
+                "export MY_TOKEN=keep-this-token\n",
+                "export MY_OTHER=other-secret\n",
+            ),
+        )
+        .unwrap();
+        let present: BTreeSet<String> = ["infisical", "bun", "lsd", "fnm", "custom"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let dups = rc_duplicates(&cat, &facts, &present);
+        assert_eq!(
+            dups,
+            vec![
+                "~/.zshrc:3: export BUN_INSTALL",
+                "~/.zshrc:4: alias ls",
+                "~/.zshrc:5: ~/.bun/bin",
+                "~/.zshrc:6: fnm env",
+                "~/.zshrc:8: export MY_OTHER",
+            ]
+        );
+        let joined = dups.join("\n");
+        for secret in [
+            "top-secret-value",
+            "review-marker",
+            "/custom/secret/bun",
+            "--secret-flag",
+            "private note",
+            "--secret",
+            "keep-this-token",
+            "other-secret",
+        ] {
+            assert!(!joined.contains(secret), "leaked {secret:?} in:\n{joined}");
+        }
     }
 
     #[test]

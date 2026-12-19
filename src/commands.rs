@@ -268,7 +268,7 @@ async fn doctor_run<'a>(
     d.rc_duplicates = shellenv::rc_duplicates(&sess.catalog, f, &snap.present());
     if !json && !d.rc_duplicates.is_empty() {
         println!(
-            "rc lines that duplicate the managed environment (safe to remove once `envira env` ran):"
+            "rc lines that overlap the managed environment (safe to remove if `envira env` covers them):"
         );
         for l in &d.rc_duplicates {
             println!("  {l}");
@@ -2622,7 +2622,7 @@ items = ["alpha"]
         );
         assert_eq!(
             v["rc_duplicates"],
-            serde_json::json!(["~/.bashrc:1: alias ls=lsd"])
+            serde_json::json!(["~/.bashrc:1: alias ls"])
         );
         assert!(!sess.paths.state_file().exists());
 
