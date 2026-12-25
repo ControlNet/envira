@@ -30,6 +30,8 @@ jobs:
           restore-keys: dist-${{ matrix.arch }}-
       # Alpine is musl-native: the binary is static and runs on any glibc or musl Linux. One
       # compile gives both the wheel (tagged for glibc and musl, as uv's are) and the binary.
+      # RUSTUP_TOOLCHAIN keeps the image's own toolchain: rust-toolchain.toml would make rustup add
+      # rustfmt and clippy first, which the build does not need and which can fail.
       - name: Build in Alpine
         run: |
           mkdir -p .cache/cargo-registry .cache/target dist
@@ -37,6 +39,7 @@ jobs:
             -e CARGO_TARGET_DIR=/src/.cache/target -w /src rust:1.100-alpine sh -euc '
               apk add -q musl-dev cmake make perl gcc g++ python3
               python3 -m venv /tmp/v && /tmp/v/bin/pip install -q "maturin>=1.9,<2"
+              export RUSTUP_TOOLCHAIN="$(cd / && rustup default | cut -d" " -f1)"
               /tmp/v/bin/maturin build --release --locked --compatibility manylinux_2_17 musllinux_1_1 -o dist
               cp .cache/target/release/envira dist/envira-${{ matrix.arch }}-linux'
           sudo chown -R "$(id -u):$(id -g)" dist .cache
